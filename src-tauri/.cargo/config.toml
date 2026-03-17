@@ -1,0 +1,25 @@
+# Build configuration for FRUST
+#
+# For CUDA builds, the compute capability is set via environment variable:
+#   CUDA_COMPUTE_CAP=61  for GT 1030 (Pascal)
+#   CUDA_COMPUTE_CAP=75  for RTX 2000 series (Turing)
+#   CUDA_COMPUTE_CAP=80  for RTX 3000 series (Ampere)
+#   CUDA_COMPUTE_CAP=89  for RTX 4000 series (Ada Lovelace)
+#
+# Or use WebGPU (wgpu) backend which works on any GPU without CUDA Toolkit:
+#   cargo tauri dev --features wgpu
+
+[build]
+rustflags = []
+
+# Enable CUDA feature by default for tauri dev/build
+[alias]
+dev-cuda = "run --features cuda"
+build-cuda = "build --features cuda"
+dev-wgpu = "run --features wgpu"
+build-wgpu = "build --features wgpu"
+
+# Environment variables for CUDA compute capability
+# GT 1030 = compute_61 (Pascal architecture)
+[env]
+CUDA_COMPUTE_CAP = "61"

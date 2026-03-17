@@ -1,0 +1,29 @@
+[workspace]
+members  = ["src-tauri", "frontend"]
+resolver = "2"
+
+# ─── Workspace-level dependency versions (DRY) ───────────────────────────────
+[workspace.dependencies]
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+anyhow      = "1"
+tokio       = { version = "1", features = ["full"] }
+tracing     = "0.1"
+
+# ─── Release profile: small binary, fast at runtime ──────────────────────────
+[profile.release]
+opt-level     = 3
+lto           = "fat"          # whole-program link-time optimisation
+codegen-units = 1              # single codegen unit for maximum inlining
+strip         = "symbols"      # strip debug symbols → smaller binary
+panic         = "abort"        # no unwinding cost
+
+# ─── Dev profile tweaks: faster incremental builds ───────────────────────────
+[profile.dev]
+opt-level = 1                  # enough for Candle tensor ops to be usable
+
+# ─── A dedicated 'bench' profile used for flamegraph profiling ────────────────
+[profile.profiling]
+inherits        = "release"
+debug           = true
+strip           = "none"

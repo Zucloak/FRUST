@@ -1,0 +1,80 @@
+[package]
+name    = "frust-backend"
+version = "0.1.0"
+edition = "2021"
+
+# ─── Tauri requires this exact binary name ────────────────────────────────────
+[[bin]]
+name = "frust-backend"
+path = "src/main.rs"
+
+# ─── Feature flags for hardware acceleration ─────────────────────────────────
+[features]
+# WebGPU-only by default (works on all GPUs including Pascal)
+# NOTE: Pascal GPUs (GT 1030, GTX 1080) lack FP16 atomic support required by candle-kernels
+# For full CUDA acceleration, you need Turing (RTX 20xx) or later
+default     = ["wgpu"]
+# Basic CUDA support — works on ALL NVIDIA GPUs (compute 6.0+)
+# Set CUDA_COMPUTE_CAP env var for your GPU (e.g., 61 for GT 1030)
+# IMPORTANT: You need CUDA Toolkit 12.x installed for compute_61 (Pascal) support
+cuda        = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+# Flash Attention 2 — requires SM80+ (Ampere: RTX 3000+, A100, etc.)
+cuda-flash  = ["cuda", "candle-flash-attn"]
+# Metal support for Apple Silicon
+metal       = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+# WebGPU support - works on any GPU (NVIDIA, AMD, Intel, Apple) without CUDA Toolkit
+# This is the recommended option for systems without proper CUDA installation
+wgpu        = ["dep:wgpu", "dep:bytemuck", "dep:futures", "dep:memmap2"]
+# CPU acceleration via Accelerate framework (macOS)
+accelerate  = ["candle-core/accelerate", "candle-nn/accelerate"]
+# Intel MKL for CPU acceleration (x86_64)
+mkl         = ["candle-core/mkl"]
+
+[dependencies]
+# Tauri
+tauri       = { version = "2", features = [] }
+
+# Candle ML — pulled from git for latest Qwen 2.5 support
+candle-core         = { git = "https://github.com/huggingface/candle", branch = "main" }
+candle-nn           = { git = "https://github.com/huggingface/candle", branch = "main" }
+candle-transformers = { git = "https://github.com/huggingface/candle", branch = "main" }
+
+# Flash-Attention 2 — optional, only compiled when cuda feature is active
+candle-flash-attn   = { git = "https://github.com/huggingface/candle", branch = "main", optional = true }
+
+# Tokeniser — Hugging Face fast tokenizer via Rust binding
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+
+# HuggingFace Hub — model download + caching
+hf-hub = { version = "0.3", features = ["tokio"] }
+
+# Reqwest — explicit dep for streaming download with progress
+reqwest  = { version = "0.12", features = ["stream"] }
+dirs-next = "2"
+futures-util = "0.3"
+
+# System info for RAM / VRAM monitoring
+sysinfo = "0.33"
+
+# Shared workspace deps
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+anyhow      = { workspace = true }
+tokio       = { workspace = true }
+tracing     = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Atomic flag for generation cancellation
+atomic = "0.6"
+
+# WebGPU dependencies (optional, for wgpu feature)
+wgpu     = { version = "0.20", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+futures  = { version = "0.3", optional = true }
+memmap2  = { version = "0.9", optional = true }
+scraper = "0.25.0"
+ahash = "0.8"
+tauri-plugin-dialog = "2.6.0"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

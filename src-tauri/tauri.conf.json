@@ -1,0 +1,38 @@
+{
+  "identifier": "com.frust.app",
+  "productName": "FRUST",
+  "version": "0.1.0",
+  "build": {
+    "beforeDevCommand": "cd frontend && trunk serve --port 1420",
+    "beforeBuildCommand": "cd frontend && trunk build --release --minify=false",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../frontend/dist"
+  },
+  "mainBinaryName": "frust-backend",
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "FRUST",
+        "width": 1200,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 600,
+        "center": true,
+        "decorations": true,
+        "transparent": false,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

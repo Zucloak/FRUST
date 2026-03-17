@@ -1,0 +1,67 @@
+# Build outputs
+/target/
+**/target/
+
+# Rust
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Node.js (frontend)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Frontend build
+frontend/dist/
+frontend/.trunk/
+
+# Tauri
+src-tauri/target/
+src-tauri/WixTools/
+src-tauri/Cargo.lock
+
+# WASM
+*.wasm
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+
+# Cache
+.cache/
+*.cache
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+
+# Test artifacts
+*.pdb
+*.exe
+!src-tauri/icons/*.png
+
+# HuggingFace cache (optional - uncomment if you don't want to track downloaded models)
+# .cache/huggingface/
+
+# Build scripts outputs
+*.pdb

@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FRUST — Local AI Runner</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="shortcut icon" type="image/x-icon" href="/favicon.ico" />
+  <link data-trunk rel="rust" href="Cargo.toml" />
+  <link data-trunk rel="copy-file" href="public/thefinal.svg" />
+  <link data-trunk rel="copy-file" href="public/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet" />
+  <!-- Expose Tauri 2.0 APIs globally for WASM bindings -->
+  <script src="https://unpkg.com/@tauri-apps/api@2.0.0/window.js"></script>
+  <script src="https://unpkg.com/@tauri-apps/api@2.0.0/core.js"></script>
+  <script src="https://unpkg.com/@tauri-apps/api@2.0.0/event.js"></script>
+
+  <script>
+    // A stable JS abstraction for Rust/WASM to call without worrying about Tauri module structure changes
+    window.frust_listen_progress = function (callback) {
+      if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+        window.__TAURI__.event.listen("model://progress", function (event) {
+          callback(event.payload);
+        }).catch(function (err) {
+          console.error("Failed to bind Tauri progress listener:", err);
+          callback({ kind: "error", message: String(err) });
+        });
+      } else {
+        console.error("Tauri event API is not loaded in window.");
+        callback({ kind: "error", message: "window.__TAURI__.event API is completely missing from Javascript context." });
+      }
+    };
+
+    // File upload handling for WASM - supports multiple files
+    window.frust_setup_file_input = function (inputId, callback) {
+      var input = document.getElementById(inputId);
+      if (input) {
+        input.onchange = function (event) {
+          var files = event.target.files;
+          if (files && files.length > 0) {
+            // Process each file
+            Array.from(files).forEach(function(file) {
+              var reader = new FileReader();
+              reader.onload = function (e) {
+                var dataUrl = e.target.result;
+                callback({
+                  name: file.name,
+                  type: file.type || 'application/octet-stream',
+                  size: file.size,
+                  data: dataUrl
+                });
+              };
+              reader.readAsDataURL(file);
+            });
+          }
+          // Reset input so same files can be selected again
+          event.target.value = '';
+        };
+        return true;
+      }
+      return false;
+    };
+
+    window.frust_trigger_file_input = function (inputId) {
+      var input = document.getElementById(inputId);
+      if (input) {
+        input.click();
+        return true;
+      }
+      return false;
+    };
+
+    // Store for file upload callbacks
+    window._frust_file_callbacks = window._frust_file_callbacks || {};
+    
+    window.frust_register_file_callback = function (inputId, callback) {
+      window._frust_file_callbacks[inputId] = callback;
+      window.frust_setup_file_input(inputId, function (fileInfo) {
+        if (window._frust_file_callbacks[inputId]) {
+          window._frust_file_callbacks[inputId](fileInfo);
+        }
+      });
+    };
+  </script>
+
+  <style>
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg-void: #080a0f;
+      --bg-base: #0c0e15;
+      --bg-card: rgba(255, 255, 255, 0.03);
+      --bg-card-hov: rgba(255, 255, 255, 0.055);
+      --bg-input: rgba(255, 255, 255, 0.05);
+      --border: rgba(255, 255, 255, 0.07);
+      --border-light: rgba(255, 255, 255, 0.12);
+
+      --or-1: #FF4500;
+      --or-2: #FF6B2B;
+      --or-3: #FF8C00;
+      --or-4: #FFB347;
+      --gradient: linear-gradient(135deg, var(--or-1), var(--or-3));
+      --gradient-glow: 0 0 40px rgba(255, 107, 43, 0.25);
+
+      --success: #34d399;
+      --danger: #f87171;
+      --text-1: #f0f2f8;
+      --text-2: #8b96b0;
+      --text-3: #4a5270;
+      --text-4: #2a2f42;
+
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 18px;
+      --sidebar-w: 280px;
+      --header-h: 52px;
+
+      font-family: 'Inter', system-ui, sans-serif;
+    }
+
+    html,
+    body {
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-void);
+      color: var(--text-1);
+    }
+
+    ::-webkit-scrollbar {
+      width: 4px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-light);
+      border-radius: 2px;
+    }
+
+    ::selection {
+      background: rgba(255, 107, 43, 0.25);
+    }
+
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      background-image: linear-gradient(rgba(255, 107, 43, 0.015) 1px, transparent 1px), linear-gradient(90deg, rgba(255, 107, 43, 0.015) 1px, transparent 1px);
+      background-size: 40px 40px;
+      pointer-events: none;
+    }
+
+    @keyframes fadeInUp {
+      from {
+        opacity: 0;
+        transform: translateY(10px);
+      }
+
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    @keyframes pulse-dot {
+
+      0%,
+      100% {
+        opacity: .3;
+        transform: scale(.75);
+      }
+
+      50% {
+        opacity: 1;
+        transform: scale(1);
+      }
+    }
+
+    .fade-in {
+      animation: fadeInUp 0.3s ease both;
+    }
+
+    .glow-text {
+      background: var(--gradient);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 16px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+      transition: all .18s ease;
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    .btn:disabled {
+      opacity: .35;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    .btn-primary {
+      background: var(--gradient);
+      color: #fff;
+      box-shadow: 0 2px 16px rgba(255, 69, 0, .3);
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 4px 24px rgba(255, 69, 0, .4);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--text-2);
+      border: 1px solid var(--border-light);
+    }
+
+    .btn-ghost:hover {
+      background: var(--bg-card-hov);
+      color: var(--text-1);
+    }
+
+    .btn-danger {
+      background: rgba(248, 113, 113, .1);
+      color: var(--danger);
+      border: 1px solid rgba(248, 113, 113, .2);
+    }
+
+    .btn-danger:hover {
+      background: rgba(248, 113, 113, .18);
+    }
+
+    select,
+    textarea {
+      font-family: inherit;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text-1);
+      border-radius: var(--radius-sm);
+      transition: border-color .15s;
+      width: 100%;
+    }
+
+    select:focus,
+    textarea:focus {
+      outline: none;
+      border-color: var(--or-2);
+      box-shadow: 0 0 0 2px rgba(255, 107, 43, .12);
+    }
+
+    select {
+      padding: 8px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    textarea {
+      padding: 10px 14px;
+      font-size: 14px;
+      resize: none;
+      line-height: 1.5;
+    }
+
+    input[type=range] {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--border-light);
+      border: none;
+      cursor: pointer;
+      width: 100%;
+    }
+
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--or-2);
+      cursor: pointer;
+      box-shadow: 0 0 8px rgba(255, 107, 43, .5);
+    }
+
+    input[type=checkbox] {
+      accent-color: var(--or-2);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    .label {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: .8px;
+      text-transform: uppercase;
+      color: var(--text-3);
+    }
+
+    .value-tag {
+      font-size: 11px;
+      font-family: 'JetBrains Mono', monospace;
+      color: var(--or-3);
+      font-weight: 500;
+    }
+
+    .dot-live {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--or-2);
+      box-shadow: 0 0 8px var(--or-2);
+      animation: pulse-dot 2s ease-in-out infinite;
+    }
+
+    .dot-idle {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-4);
+    }
+
+    .typing-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      animation: pulse-dot 1.2s ease-in-out infinite;
+    }
+
+    /* ── Thinking indicator ─────────────────────────────────────────── */
+    .thinking-indicator {
+      animation: fadeInUp 0.3s ease both;
+    }
+
+    .thinking-brain {
+      font-size: 18px;
+      animation: brain-pulse 1.5s ease-in-out infinite;
+    }
+
+    @keyframes brain-pulse {
+
+      0%,
+      100% {
+        transform: scale(1);
+        opacity: 0.7;
+      }
+
+      50% {
+        transform: scale(1.15);
+        opacity: 1;
+      }
+    }
+
+    .thinking-dots {
+      display: inline-flex;
+      gap: 0;
+    }
+
+    .tdot {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--or-3);
+      animation: dot-cascade 1.2s ease-in-out infinite;
+    }
+
+    @keyframes dot-cascade {
+
+      0%,
+      100% {
+        opacity: 0.2;
+        transform: translateY(0);
+      }
+
+      50% {
+        opacity: 1;
+        transform: translateY(-3px);
+      }
+    }
+
+    /* ── Typing cursor ─────────────────────────────────────────────── */
+    .typing-cursor::after {
+      content: '▌';
+      color: var(--or-3);
+      font-weight: 400;
+      animation: cursor-blink 0.6s step-end infinite;
+      margin-left: 1px;
+    }
+
+    @keyframes cursor-blink {
+
+      0%,
+      100% {
+        opacity: 1;
+      }
+
+      50% {
+        opacity: 0;
+      }
+    }
+
+    /* ── Shiny Shimmering Text ─────────────────────────────────────── */
+    .shiny-text {
+      background: linear-gradient(90deg, var(--text-3) 0%, #ffffff 50%, var(--text-3) 100%);
+      background-size: 200% auto;
+      color: transparent !important;
+      -webkit-background-clip: text;
+      background-clip: text;
+      animation: shine 3s linear infinite;
+    }
+
+    @keyframes shine {
+      to {
+        background-position: 200% center;
+      }
+    }
+
+    /* ── Pulse animation for loading bar ───────────────────────────── */
+    @keyframes pulse {
+
+      0%,
+      100% {
+        opacity: 0.6;
+      }
+
+      50% {
+        opacity: 1;
+      }
+    }
+
+    /* ── Tool calling UI animations ───────────────────────────── */
+    @keyframes fadeIn {
+      from {
+        opacity: 0;
+        transform: translateX(-10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(0);
+      }
+    }
+
+    @keyframes slideDown {
+      from {
+        opacity: 0;
+        max-height: 0;
+        transform: translateY(-10px);
+      }
+      to {
+        opacity: 1;
+        max-height: 500px;
+        transform: translateY(0);
+      }
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @keyframes fadeInSlide {
+      from {
+        opacity: 0;
+        transform: translateX(-15px);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(0);
+      }
+    }
+
+    @keyframes pulse {
+      0%, 100% {
+        opacity: 0.6;
+      }
+      50% {
+        opacity: 1;
+      }
+    }
+
+    .spin-animation {
+      animation: spin 1s linear infinite;
+    }
+
+    /* ── Markdown content styles ─────────────────────────────────────── */
+    .markdown-content p {
+      margin: 0 0 0.75em 0;
+    }
+    .markdown-content p:last-child {
+      margin-bottom: 0;
+    }
+    .markdown-content strong {
+      font-weight: 600;
+      color: var(--text-1);
+    }
+    .markdown-content em {
+      font-style: italic;
+    }
+    .markdown-content ul, .markdown-content ol {
+      margin: 0.5em 0;
+      padding-left: 1.5em;
+    }
+    .markdown-content li {
+      margin: 0.25em 0;
+    }
+    .markdown-content ul li {
+      list-style-type: disc;
+    }
+    .markdown-content ol li {
+      list-style-type: decimal;
+    }
+    .markdown-content code {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 0.15em 0.4em;
+      border-radius: 4px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.9em;
+    }
+    .markdown-content pre {
+      background: rgba(0, 0, 0, 0.3);
+      padding: 0.75em 1em;
+      border-radius: 8px;
+      overflow-x: auto;
+      margin: 0.75em 0;
+    }
+    .markdown-content pre code {
+      background: transparent;
+      padding: 0;
+    }
+    .markdown-content blockquote {
+      border-left: 3px solid var(--or-2);
+      padding-left: 1em;
+      margin: 0.75em 0;
+      color: var(--text-2);
+    }
+    .markdown-content h1, .markdown-content h2, .markdown-content h3 {
+      margin: 1em 0 0.5em 0;
+      font-weight: 600;
+    }
+    .markdown-content h1 { font-size: 1.4em; }
+    .markdown-content h2 { font-size: 1.25em; }
+    .markdown-content h3 { font-size: 1.1em; }
+    .markdown-content hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 1em 0;
+    }
+    .markdown-content a {
+      color: var(--or-2);
+      text-decoration: none;
+    }
+    .markdown-content a:hover {
+      text-decoration: underline;
+    }
+  </style>
+</head>
+
+<body></body>
+
+</html>

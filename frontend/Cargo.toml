@@ -1,0 +1,60 @@
+[package]
+name    = "frust-frontend"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "frust-frontend"
+path = "src/main.rs"
+
+[dependencies]
+leptos               = { version = "0.7", features = ["csr"] }
+wasm-bindgen         = "0.2"
+wasm-bindgen-futures = "0.4"
+console_error_panic_hook = "0.1"
+serde-wasm-bindgen   = "0.6"
+
+# Web APIs
+web-sys = { version = "0.3", features = [
+    "Window",
+    "console",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlTextAreaElement",
+    "HtmlSelectElement",
+    "HtmlInputElement",
+    "EventTarget",
+    "Event",
+    "KeyboardEvent",
+    # WebGPU features (PascalCase as per web-sys convention)
+    "Gpu",
+    "GpuAdapter",
+    "GpuDevice",
+    "GpuBuffer",
+    "GpuComputePipeline",
+    "GpuBindGroup",
+    "GpuBindGroupLayout",
+    "GpuCommandEncoder",
+    "GpuComputePassEncoder",
+    "GpuPipelineLayout",
+    "GpuShaderModule",
+    "Navigator",
+    "GpuQueue",
+] }
+
+js-sys = "0.3"
+
+# IndexedDB for conversation persistence
+rexie = "0.6"
+
+# UUID for conversation IDs
+uuid = { version = "1.0", features = ["v4", "js", "serde"] }
+
+# JSON serialisation for Tauri invoke payloads
+serde      = { workspace = true }
+serde_json = { workspace = true }
+getrandom = { version = "0.2.17", features = ["js"] }
+
+# Markdown rendering
+pulldown-cmark = "0.9"

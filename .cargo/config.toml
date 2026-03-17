@@ -1,0 +1,20 @@
+# FRUST Cargo Configuration
+#
+# CUDA Compute Capability for GT 1030 (Pascal)
+# CUDA 12.6 supports Pascal architecture (SM 61)
+[env]
+CUDA_COMPUTE_CAP = "61"
+CUDA_PATH = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6"
+
+# GPU Architecture Reference:
+# SM 61  - Pascal (GT 1030, GTX 1080) - CUDA 11.x-12.x
+# SM 70  - Volta (V100) - CUDA 11.x-12.x
+# SM 75  - Turing (RTX 2080) - CUDA 11.x-13.x
+# SM 80  - Ampere (RTX 3090, A100) - CUDA 11.x-13.x
+# SM 86  - Ampere (RTX 3090 Ti) - CUDA 11.x-13.x
+# SM 89  - Ada Lovelace (RTX 4090) - CUDA 12.x-13.x
+# SM 90  - Hopper (H100) - CUDA 12.x-13.x
+
+# WASM target settings for trunk/wasm-opt compatibility
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+bulk-memory,+sign-extension-extensions"]

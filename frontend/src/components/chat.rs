@@ -1,0 +1,1541 @@
+//! # Chat View (Leptos 0.7) — Premium UI with Character-by-Character Animation
+//!
+//! Features:
+//! - Character-by-character typing animation at ~60fps for seamless output
+//! - Expandable "Thought Process" UI similar to ChatGPT
+//! - Conversation history for multi-turn context
+//! - IndexedDB persistence with checkpoint every 5 tokens
+
+use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use uuid::Uuid;
+use js_sys::Function;
+
+use crate::app::{SamplingParams, SparsityConfig};
+use crate::tauri_bridge;
+use crate::storage;
+
+// JavaScript interop for file uploads
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = window, js_name = frust_trigger_file_input)]
+    fn frust_trigger_file_input(input_id: &str) -> bool;
+    
+    #[wasm_bindgen(js_namespace = window, js_name = frust_register_file_callback)]
+    fn frust_register_file_callback(input_id: &str, callback: &Function);
+}
+
+/// File info received from JavaScript
+#[derive(Deserialize, Clone)]
+struct JsFileInfo {
+    name: String,
+    #[serde(rename = "type")]
+    mime_type: String,
+    size: u64,
+    data: String, // Base64 data URL
+}
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+/// Attached file for multimodal input
+#[derive(Clone, Debug)]
+pub struct AttachedFile {
+    pub id: String,
+    pub name: String,
+    pub file_type: FileType,
+    pub size: u64,
+    pub preview: Option<String>, // Base64 preview for images
+    pub content: Option<String>, // Base64 content or extracted text
+}
+
+/// Search result for tool calling UI
+#[derive(Clone, Debug)]
+pub struct SearchResultItem {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// State for tool calling (web search) UI
+pub struct ToolCallState {
+    pub is_searching: RwSignal<bool>,
+    pub search_query: RwSignal<String>,
+    pub search_results: RwSignal<Vec<SearchResultItem>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileType {
+    Image,
+    Video,
+    Document,
+    Code,
+    Other,
+}
+
+impl FileType {
+    pub fn from_mime(mime: &str) -> Self {
+        if mime.starts_with("image/") {
+            FileType::Image
+        } else if mime.starts_with("video/") {
+            FileType::Video
+        } else if mime.contains("pdf") || mime.contains("document") || mime.contains("text") {
+            FileType::Document
+        } else if mime.contains("javascript") || mime.contains("python") || mime.contains("rust")
+            || mime.contains("json") || mime.contains("html") || mime.contains("css") {
+            FileType::Code
+        } else {
+            FileType::Other
+        }
+    }
+    
+    pub fn icon(&self) -> &'static str {
+        match self {
+            FileType::Image => "🖼️",
+            FileType::Video => "🎬",
+            FileType::Document => "📄",
+            FileType::Code => "💻",
+            FileType::Other => "📎",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub role:    Role,
+    pub content: RwSignal<String>,
+    pub thinking_content: RwSignal<String>,
+    /// Whether this is a purely hidden system thinking message (currently unused, keeping for compat)
+    pub is_thinking: bool,
+    /// Token count for checkpointing
+    pub token_count: RwSignal<usize>,
+    /// Unique ID for storage
+    pub id: String,
+    /// Conversation ID
+    pub conversation_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Role { User, Assistant }
+
+#[derive(Serialize)]
+struct GenerateArgs {
+    request: GenerateRequest,
+}
+
+#[derive(Serialize)]
+struct GenerateRequest {
+    prompt:          String,
+    max_new_tokens:  usize,
+    sampling:        SamplingParams,
+    sparsity:        SparsityConfig,
+    /// Conversation history as (role, content) pairs
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history:         Vec<(String, String)>,
+    /// Whether to reset context (new conversation)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_context:   Option<bool>,
+    /// When false, skip deep thinking for faster responses
+    thinking_enabled: bool,
+    /// Raw search results to be agentically evaluated by the backend
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agentic_search_results: Option<Vec<crate::tauri_bridge::SearchResult>>,
+    /// Cached 5W1H reasoning to skip the thinking phase
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_5w1h: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamEvent {
+    Token { text: String },
+    /// Thinking token (shown inside expandable Thought Process)
+    Thinking { text: String },
+    /// Status update (agentic tools, reasoning steps)
+    Status { text: String },
+    /// New 5W1H context to cache locally in IndexedDB
+    AgenticContextUpdate { query: String, context: String },
+    Done  {
+        tokens_generated: usize,
+        cache_size_tokens: usize,
+        cache_ram_mb: f64,
+        #[serde(default)]
+        dms_stats: Option<DmsStats>,
+    },
+    Error { message: String },
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct DmsStats {
+    current_tokens: usize,
+    total_processed: usize,
+    total_evicted: usize,
+    summary_tokens: usize,
+    memory_mb: f64,
+    trash_buffer_size: usize,
+}
+
+// ─── Character-by-Character Animation Engine ──────────────────────────────────
+
+/// Buffer of text waiting to be revealed character by character.
+/// Incoming tokens are pushed here; a JS interval drains chars smoothly.
+thread_local! {
+    /// Incoming text buffer (tokens arrive in chunks, we drip chars out)
+    static CHAR_BUFFER: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    /// Active interval handle (so we can clear it)
+    static INTERVAL_HANDLE: std::cell::Cell<Option<i32>> = std::cell::Cell::new(None);
+    /// Whether the model is currently in "thinking" mode
+    static IS_THINKING: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Push new text into the character buffer (called when tokens arrive)
+fn push_to_char_buffer(text: &str) {
+    CHAR_BUFFER.with(|buf| {
+        buf.borrow_mut().push_str(text);
+    });
+}
+
+/// Start the character-drip animation interval.
+/// Reveals characters smoothly to prevent the "pause after word" effect.
+fn start_char_animation(target: RwSignal<String>) {
+    // Don't start if already running
+    let already_running = INTERVAL_HANDLE.with(|h| h.get().is_some());
+    if already_running {
+        return;
+    }
+
+    let window = web_sys::window().expect("no window");
+    let closure = Closure::wrap(Box::new(move || {
+        let ch = CHAR_BUFFER.with(|buf| {
+            let mut b = buf.borrow_mut();
+            let b_len = b.len();
+            if b_len == 0 {
+                return None;
+            }
+            
+            // To prevent stalling block-by-block, take more chars per tick.
+            // Higher throughput = smoother ChatGPT-like streaming.
+            let take_n = if b_len > 80 { 8 } else if b_len > 40 { 5 } else { 3 };
+            
+            let boundary = b.char_indices()
+                .nth(take_n)
+                .map(|(i, _)| i)
+                .unwrap_or(b_len);
+            let chunk: String = b.drain(..boundary).collect();
+            Some(chunk)
+        });
+
+        if let Some(chars) = ch {
+            target.update(|s| s.push_str(&chars));
+        }
+    }) as Box<dyn FnMut()>);
+
+    let handle = window
+        .set_interval_with_callback_and_timeout_and_arguments_0(
+            closure.as_ref().unchecked_ref(),
+            10, // ~100fps / high-throughput character drip
+        )
+        .expect("setInterval failed");
+
+    closure.forget();
+    INTERVAL_HANDLE.with(|h| h.set(Some(handle)));
+}
+
+/// Stop the character animation and flush remaining buffer immediately.
+fn stop_char_animation(target: RwSignal<String>) {
+    // Clear the interval
+    if let Some(handle) = INTERVAL_HANDLE.with(|h| h.get()) {
+        if let Some(window) = web_sys::window() {
+            window.clear_interval_with_handle(handle);
+        }
+        INTERVAL_HANDLE.with(|h| h.set(None));
+    }
+
+    // Flush any remaining chars immediately
+    let remaining = CHAR_BUFFER.with(|buf| {
+        let mut b = buf.borrow_mut();
+        let text = b.clone();
+        b.clear();
+        text
+    });
+    if !remaining.is_empty() {
+        target.update(|s| s.push_str(&remaining));
+    }
+    // Final sanitization pass on the entire accumulated content
+    target.update(|s| {
+        let clean = sanitize_think_tags(s);
+        *s = clean;
+    });
+}
+
+/// Strip ALL think-tag and search_context garbage from text.
+fn sanitize_think_tags(text: &str) -> String {
+    let mut clean = text.to_string();
+    loop {
+        let prev = clean.clone();
+        // Remove all known think-tag and search_context patterns
+        for pat in [
+            "</think>", "/think>", "</ think>", "</Think>", "/Think>",
+            "<think>", "< think>", "<Think>",
+            "</think", "/think", "< /think",
+            "<search_context>", "</search_context>",
+        ] {
+            clean = clean.replace(pat, "");
+        }
+        if clean == prev { break; }
+    }
+    clean
+}
+
+/// Convert markdown text to sanitized HTML for display
+fn markdown_to_html(text: &str) -> String {
+    use pulldown_cmark::{Parser, html, Options};
+    
+    // Parse markdown with common extensions enabled
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    
+    let parser = Parser::new_ext(text, options);
+    let mut html_output = String::new();
+    html::push_html(&mut html_output, parser);
+    
+    html_output
+}
+
+/// Decode base64 data URL to string content
+fn base64_decode(data_url: &str) -> String {
+    // Handle data URLs: data:content/type;base64,<data>
+    let base64_part = if let Some(idx) = data_url.find(",") {
+        &data_url[idx + 1..]
+    } else {
+        data_url
+    };
+    
+    // Use web_sys window.atob for base64 decoding in WASM
+    if let Some(window) = web_sys::window() {
+        if let Ok(decoded) = window.atob(base64_part) {
+            return decoded;
+        }
+    }
+    
+    // Fallback: return a placeholder
+    format!("[Binary data: {} bytes]", base64_part.len())
+}
+
+// ─── Tauri event listener ─────────────────────────────────────────────────────
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen)]
+    async fn tauri_listen(event: &str, handler: &js_sys::Function) -> JsValue;
+}
+
+fn listen_stream(
+    on_token:      impl Fn(String) + 'static,
+    on_thinking:   impl Fn(String) + 'static,
+    on_status:     impl Fn(String) + 'static,
+    on_agentic_ctx:impl Fn(String, String) + 'static,
+    on_done:       impl Fn(usize, usize, f64) + 'static,
+    on_error:      impl Fn(String) + 'static,
+) {
+    spawn_local(async move {
+        let handler = Closure::wrap(Box::new(move |payload: JsValue| {
+            if let Ok(v) = serde_wasm_bindgen::from_value::<serde_json::Value>(payload) {
+                // Tauri wraps the payload: { payload: <our event> }
+                let inner = v.get("payload").cloned().unwrap_or(v);
+                match serde_json::from_value::<StreamEvent>(inner) {
+                    Ok(StreamEvent::Token { text }) => on_token(text),
+                    Ok(StreamEvent::Thinking { text }) => on_thinking(text),
+                    Ok(StreamEvent::Status { text }) => on_status(text),
+                    Ok(StreamEvent::AgenticContextUpdate { query, context }) => on_agentic_ctx(query, context),
+                    Ok(StreamEvent::Done { tokens_generated, cache_size_tokens, cache_ram_mb, .. }) =>
+                        on_done(tokens_generated, cache_size_tokens, cache_ram_mb),
+                    Ok(StreamEvent::Error { message }) => on_error(message),
+                    Err(_) => {}
+                }
+            }
+        }) as Box<dyn Fn(JsValue)>);
+
+        tauri_listen("generation://token", handler.as_ref().unchecked_ref()).await;
+        handler.forget();
+    });
+}
+
+/// Helper to register file input callbacks with JavaScript
+fn setup_file_callback(input_id: &'static str, attached_files: RwSignal<Vec<AttachedFile>>) {
+    let callback = Closure::wrap(Box::new(move |info: JsValue| {
+        if let Ok(file_info) = serde_wasm_bindgen::from_value::<JsFileInfo>(info) {
+            let file_type = if file_info.mime_type.starts_with("image/") {
+                FileType::Image
+            } else if file_info.mime_type.starts_with("video/") {
+                FileType::Video
+            } else if file_info.mime_type.contains("pdf")
+                || file_info.mime_type.contains("document")
+                || file_info.mime_type.contains("text")
+                || file_info.name.ends_with(".pdf")
+                || file_info.name.ends_with(".txt")
+                || file_info.name.ends_with(".md")
+                || file_info.name.ends_with(".doc")
+                || file_info.name.ends_with(".docx") {
+                FileType::Document
+            } else {
+                FileType::Code
+            };
+            
+            let is_image = file_type == FileType::Image;
+            let content = if is_image {
+                // For images, store the data URL as content
+                Some(file_info.data.clone())
+            } else {
+                // For documents/code, store the base64 data
+                Some(file_info.data)
+            };
+            attached_files.update(|files| {
+                files.push(AttachedFile {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: file_info.name,
+                    file_type,
+                    size: file_info.size,
+                    preview: if is_image { content.clone() } else { None },
+                    content,
+                });
+            });
+        }
+    }) as Box<dyn Fn(JsValue)>);
+    
+    frust_register_file_callback(input_id, callback.as_ref().unchecked_ref());
+    callback.forget();
+}
+
+// ─── ChatView ─────────────────────────────────────────────────────────────────
+
+#[component]
+pub fn ChatView(
+    messages:         RwSignal<Vec<ChatMessage>>,
+    is_generating:    RwSignal<bool>,
+    model_loaded:     RwSignal<bool>,
+    sparsity:         RwSignal<SparsityConfig>,
+    sampling:         RwSignal<SamplingParams>,
+    context_config:   RwSignal<crate::app::ContextConfig>,
+    thinking_enabled: RwSignal<bool>,
+    model_id:         RwSignal<String>,
+    cogs:             RwSignal<Vec<crate::components::settings::CogConfig>>,
+) -> impl IntoView {
+    let input_text   = RwSignal::new(String::new());
+    let gen_stats    = RwSignal::new(String::new());
+    let is_thinking  = RwSignal::new(false);
+    let show_attach_menu = RwSignal::new(false);
+    let attached_files = RwSignal::new(Vec::<AttachedFile>::new());
+    let show_all_files = RwSignal::new(false); // Toggle for expanded file list
+    
+    // Tool calling state for web search UI
+    let is_searching = RwSignal::new(false);
+    let search_query = RwSignal::new(String::new());
+    let search_results = RwSignal::new(Vec::<SearchResultItem>::new());
+    let agentic_status = RwSignal::new(Option::<String>::None);
+
+    // Initialize storage & load history on first render
+    let _ = Effect::new(move |_| {
+        spawn_local(async move {
+            let _ = storage::init_storage().await;
+            
+            // Try to load the most recent conversation
+            if let Ok(convs) = storage::list_conversations().await {
+                if let Some(latest) = convs.first() {
+                    // Load last 50 messages
+                    if let Ok(stored_msgs) = storage::load_messages(&latest.id, 0, 50).await {
+                        let mut loaded = Vec::new();
+                        for sm in stored_msgs {
+                            let role = if sm.role == "user" { Role::User } else { Role::Assistant };
+                            let content = sm.content.clone();
+                            
+                            // Split out thinking content if present (supports both formats)
+                            let mut txt = content.clone();
+                            let mut thk = String::new();
+                            if content.starts_with("<search_context>\n") {
+                                if let Some(end_idx) = content.find("\n</search_context>\n") {
+                                    thk = content[17..end_idx].to_string();
+                                    txt = content[end_idx + 19..].to_string();
+                                }
+                            } else if content.starts_with("<think>\n") {
+                                if let Some(end_idx) = content.find("\n</think>\n") {
+                                    thk = content[8..end_idx].to_string();
+                                    txt = content[end_idx + 10..].to_string();
+                                }
+                            }
+                            
+                            loaded.push(ChatMessage {
+                                id: sm.id,
+                                conversation_id: sm.conversation_id,
+                                role,
+                                content: RwSignal::new(txt),
+                                thinking_content: RwSignal::new(thk),
+                                is_thinking: sm.is_thinking,
+                                token_count: RwSignal::new(sm.token_count),
+                            });
+                        }
+                        if !loaded.is_empty() {
+                            messages.set(loaded);
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    // Initialize file upload callbacks
+    let _ = Effect::new(move |_| {
+        let files = attached_files;
+        setup_file_callback("file-input-image", files);
+        setup_file_callback("file-input-video", files);
+        setup_file_callback("file-input-document", files);
+        setup_file_callback("file-input-code", files);
+    });
+
+    // Register stream listener once
+    let _ = Effect::new(move |_| {
+        let gen_is  = is_generating;
+        let gen_st  = gen_stats;
+        let msgs    = messages;
+        let thinking = is_thinking;
+        let a_status = agentic_status;
+
+        listen_stream(
+            // on_token: push text into character animation buffer
+            move |text| {
+                // If we were thinking, transition to showing output
+                if thinking.get_untracked() {
+                    thinking.set(false);
+                    IS_THINKING.with(|t| t.set(false));
+                }
+
+                // Sanitize before pushing to buffer
+                let clean = sanitize_think_tags(&text);
+                if clean.trim().is_empty() {
+                    return; // Drop empty/tag-only tokens
+                }
+
+                if let Some(last) = msgs.with(|m| m.last().cloned()) {
+                    if last.role == Role::Assistant && !last.is_thinking {
+                        // Start animation if not running
+                        start_char_animation(last.content);
+                        // Push text into buffer for character-by-character reveal
+                        push_to_char_buffer(&clean);
+                    }
+                }
+            },
+            // on_thinking: stream into thinking_content (sanitized)
+            move |text| {
+                if !thinking.get_untracked() {
+                    thinking.set(true);
+                    IS_THINKING.with(|t| t.set(true));
+                }
+                // Sanitize think-tag garbage from thinking text
+                let clean = sanitize_think_tags(&text);
+                if clean.trim().is_empty() {
+                    return; // Drop empty/tag-only content
+                }
+                if let Some(last) = msgs.with(|m| m.last().cloned()) {
+                    if last.role == Role::Assistant && !last.is_thinking {
+                        last.thinking_content.update(|s| s.push_str(&clean));
+                    }
+                }
+            },
+            // on_status: update agentic UI status
+            move |text| {
+                if text.is_empty() {
+                    a_status.set(None);
+                } else {
+                    a_status.set(Some(text));
+                }
+            },
+            // on_agentic_context: save 5W1H persona to DB
+            move |query, context| {
+                spawn_local(async move {
+                    let _ = storage::save_persona(&query, &context).await;
+                });
+            },
+            // on_done: stop animation, flush remaining, update stats
+            move |tok, cache, ram| {
+                thinking.set(false);
+                IS_THINKING.with(|t| t.set(false));
+
+                // Stop animation and flush remaining chars
+                if let Some(last) = msgs.with_untracked(|m| m.last().cloned()) {
+                    if last.role == Role::Assistant {
+                        stop_char_animation(last.content);
+
+                        // FALLBACK: If response content is empty but thinking has content,
+                        // the model's answer is trapped in the thinking section.
+                        // This happens with tiny models (0.5B, 0.8B) that don't properly
+                        // separate reasoning from response. Promote thinking → response.
+                        let response_text = last.content.get_untracked();
+                        let thinking_text = last.thinking_content.get_untracked();
+                        let clean_response = sanitize_think_tags(&response_text);
+                        let is_response_empty = clean_response.replace("</", "").trim().is_empty();
+                        if is_response_empty && !thinking_text.trim().is_empty() {
+                            let clean_thinking = sanitize_think_tags(&thinking_text);
+                            if !clean_thinking.trim().is_empty() {
+                                last.content.set(clean_thinking);
+                                last.thinking_content.set(String::new()); // Clear thinking since it's now the response
+                            }
+                        }
+
+                        // Save finished message to DB
+                        let r_text = last.content.get_untracked();
+                        let t_text = last.thinking_content.get_untracked();
+                        let msg_id = last.id.clone();
+                        let c_id = last.conversation_id.clone();
+                        let is_thinking = last.is_thinking;
+                        
+                        spawn_local(async move {
+                            let mut full_content = r_text;
+                            if !t_text.is_empty() {
+                                full_content = format!("<search_context>\n{}\n</search_context>\n{}", t_text, full_content);
+                            }
+                            let _ = storage::save_message(&storage::StoredMessage {
+                                id: msg_id,
+                                conversation_id: c_id,
+                                role: "assistant".to_string(),
+                                content: full_content,
+                                timestamp: js_sys::Date::now() as i64,
+                                token_count: tok,
+                                is_thinking,
+                            }).await;
+                        });
+                    }
+                }
+                gen_st.set(format!("{tok} tokens · cache {cache} · {ram:.1} MB"));
+                gen_is.set(false);
+            },
+            // on_error
+            move |msg| {
+                thinking.set(false);
+                IS_THINKING.with(|t| t.set(false));
+                a_status.set(None);
+                gen_st.set(format!("Error: {msg}"));
+                gen_is.set(false);
+            },
+        );
+    });
+
+    let send = {
+        let input_text = input_text;
+        move || {
+            let prompt = input_text.get_untracked().trim().to_string();
+            if prompt.is_empty() || !model_loaded.get_untracked() { return; }
+
+            // Generate conversation ID for this exchange
+            let conversation_id = Uuid::new_v4().to_string();
+            
+            // Build conversation history from existing messages (excluding thinking messages)
+            let history: Vec<(String, String)> = messages.get_untracked()
+                .iter()
+                .filter(|m| !m.is_thinking)
+                .map(|m| {
+                    let role = match m.role {
+                        Role::User => "user".to_string(),
+                        Role::Assistant => "assistant".to_string(),
+                    };
+                    (role, m.content.get_untracked())
+                })
+                .collect();
+            
+            // Determine if this is a new conversation (no history)
+            let is_new_conversation = history.is_empty();
+            
+            // Build enhanced prompt with file content
+            let files = attached_files.get_untracked();
+            let enhanced_prompt = if !files.is_empty() {
+                let mut parts = Vec::new();
+                
+                for file in &files {
+                    match file.file_type {
+                        FileType::Image => {
+                            // For images, note that we have an image attachment
+                            parts.push(format!("[Attached image: {}]", file.name));
+                        }
+                        FileType::Document | FileType::Code => {
+                            // For documents/code, extract and include the content
+                            if let Some(content) = &file.content {
+                                // Decode base64 content
+                                let decoded = base64_decode(content);
+                                parts.push(format!(
+                                    "--- Begin {} {} ---\n{}\n--- End {} ---",
+                                    file.file_type.icon(),
+                                    file.name,
+                                    decoded,
+                                    file.name
+                                ));
+                            }
+                        }
+                        _ => {
+                            parts.push(format!("[Attached file: {}]", file.name));
+                        }
+                    }
+                }
+                
+                if parts.is_empty() {
+                    prompt.clone()
+                } else {
+                    format!("{}\n\n{}", parts.join("\n\n"), prompt)
+                }
+            } else {
+                prompt.clone()
+            };
+            
+            // Add user message (show original prompt without file content for display)
+            let user_msg_id = Uuid::new_v4().to_string();
+            let user_msg = ChatMessage {
+                id: user_msg_id.clone(),
+                conversation_id: conversation_id.clone(),
+                role:    Role::User,
+                content: RwSignal::new(prompt.clone()),
+                thinking_content: RwSignal::new(String::new()),
+                is_thinking: false,
+                token_count: RwSignal::new(0),
+            };
+            messages.update(|m| m.push(user_msg.clone()));
+
+            // Store user message asynchronously
+            let p_clone = prompt.clone();
+            let c_id = conversation_id.clone();
+            spawn_local(async move {
+                let _ = storage::save_message(&storage::StoredMessage {
+                    id: user_msg_id,
+                    conversation_id: c_id,
+                    role: "user".to_string(),
+                    content: p_clone,
+                    timestamp: js_sys::Date::now() as i64,
+                    token_count: 0,
+                    is_thinking: false,
+                }).await;
+            });
+            
+            // Add empty assistant placeholder
+            let assistant_msg_id = Uuid::new_v4().to_string();
+            let assistant_content = RwSignal::new(String::new());
+            let assistant_thinking = RwSignal::new(String::new());
+            let assistant_msg = ChatMessage {
+                id: assistant_msg_id.clone(),
+                conversation_id: conversation_id.clone(),
+                role:    Role::Assistant,
+                content: assistant_content,
+                thinking_content: assistant_thinking,
+                is_thinking: false,
+                token_count: RwSignal::new(0),
+            };
+            messages.update(|m| m.push(assistant_msg.clone()));
+
+            // Store blank assistant message asynchronously (will be updated on Done)
+            let c_id2 = conversation_id.clone();
+            spawn_local(async move {
+                let _ = storage::save_message(&storage::StoredMessage {
+                    id: assistant_msg_id,
+                    conversation_id: c_id2,
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    timestamp: js_sys::Date::now() as i64,
+                    token_count: 0,
+                    is_thinking: false,
+                }).await;
+            });
+
+            input_text.set(String::new());
+            attached_files.set(Vec::new()); // Clear attached files after sending
+            is_generating.set(true);
+            is_thinking.set(false);
+            gen_stats.set(String::new());
+
+            // Clear any leftover char buffer from previous generation
+            CHAR_BUFFER.with(|buf| buf.borrow_mut().clear());
+            INTERVAL_HANDLE.with(|h| {
+                if let Some(handle) = h.get() {
+                    if let Some(window) = web_sys::window() {
+                        window.clear_interval_with_handle(handle);
+                    }
+                    h.set(None);
+                }
+            });
+
+            let sam = sampling.get_untracked();
+            let sp  = sparsity.get_untracked();
+            
+            // Debug: Log entire cogs list
+            let cogs_list = cogs.get_untracked();
+            web_sys::console::log_1(&format!("[DEBUG] Cogs list: {:?}", cogs_list.iter().map(|c| format!("{}={}", c.id, c.enabled)).collect::<Vec<_>>()).into());
+            
+            // Check if web search cog is enabled
+            let web_search_enabled = cogs_list
+                .iter()
+                .any(|c| c.id == "builtin-web-search" && c.enabled);
+            
+            // Log cog status for debugging
+            web_sys::console::log_1(&format!("[Web Search Cog] enabled: {}", web_search_enabled).into());
+            
+            // Keywords that suggest the query needs web search
+            let needs_search = web_search_enabled && {
+                let p = prompt.to_lowercase();
+                let needs = p.contains("current") || p.contains("latest") || p.contains("recent") ||
+                p.contains("news") || p.contains("today") || p.contains("now") ||
+                p.contains("weather") || p.contains("price") || p.contains("stock") ||
+                p.contains("who is") || p.contains("what is") && p.contains("now") ||
+                p.contains("when") && (p.contains("next") || p.contains("this year")) ||
+                p.contains("search") || p.contains("look up") || p.contains("find") ||
+                p.contains("happening") || p.contains("going on") || p.contains("2024") ||
+                p.contains("2025") || p.contains("2026") ||
+                p.contains("situation") || p.contains("conflict") || p.contains("war") ||
+                p.contains("crisis") || p.contains("update") || p.contains("events") ||
+                p.contains("iran") || p.contains("israel") || p.contains("ukraine") ||
+                p.contains("president") || p.contains("election") || p.contains("government") ||
+                p.contains("real-time") || p.contains("right now") || p.contains("this week") ||
+                p.contains("this month") || p.contains("this year");
+                web_sys::console::log_1(&format!("[Web Search Cog] needs_search: {}, prompt: {}", needs, p).into());
+                needs
+            };
+
+            // Clone signals for async block
+            let is_searching_sig = is_searching;
+            let search_query_sig = search_query;
+            let search_results_sig = search_results;
+            let is_gen_sig = is_generating;  // Clone for cancellation check
+            
+            spawn_local(async move {
+                // Check if cancelled before starting
+                if !is_gen_sig.get_untracked() {
+                    return;
+                }
+                
+                let mut agentic_results = None;
+                let mut cached_5w1h = None;
+                
+                let final_prompt = if needs_search {
+                    // Try to recall cached 5W1H context before spinning up search
+                    is_searching_sig.set(true);
+                    let a_status = agentic_status;
+                    a_status.set(Some("Recalling local context...".into()));
+                    if let Ok(Some(cached_persona)) = storage::find_similar_persona(&prompt).await {
+                        cached_5w1h = Some(cached_persona);
+                    }
+                    a_status.set(None);
+                    
+                    // Show searching UI
+                    search_query_sig.set(prompt.clone());
+                    search_results_sig.set(Vec::new());
+                    
+                    web_sys::console::log_1(&format!("[Web Search Cog] Performing search for: {}", prompt).into());
+                    
+                    // Perform web search with timeout handling, limiting to 7 results for agentic reading
+                    let search_result = tauri_bridge::web_search(&prompt, 7).await;
+                    
+                    // Check if cancelled after search
+                    if !is_gen_sig.get_untracked() {
+                        is_searching_sig.set(false);
+                        return;
+                    }
+                    
+                    match search_result {
+                        Ok(results) => {
+                            // Update search results for UI
+                            let ui_results: Vec<SearchResultItem> = results.iter()
+                                .map(|r| SearchResultItem {
+                                    title: r.title.clone(),
+                                    url: r.url.clone(),
+                                    snippet: r.snippet.clone(),
+                                })
+                                .collect();
+                            search_results_sig.set(ui_results);
+                            is_searching_sig.set(false);
+                            
+                            if !results.is_empty() {
+                                agentic_results = Some(results);
+                                enhanced_prompt
+                            } else {
+                                web_sys::console::log_1(&"[Web Search Cog] No results found, using original prompt".into());
+                                enhanced_prompt
+                            }
+                        }
+                        Err(e) => {
+                            is_searching_sig.set(false);
+                            // Log error but continue with original prompt
+                            web_sys::console::log_1(&format!("[Web Search Error: {}]", e).into());
+                            enhanced_prompt
+                        }
+                    }
+                } else {
+                    enhanced_prompt
+                };
+                
+                let args = GenerateArgs {
+                    request: GenerateRequest {
+                        prompt: final_prompt,
+                        max_new_tokens: 1024,
+                        sampling: sam,
+                        sparsity: sp,
+                        history,
+                        reset_context: if is_new_conversation { Some(true) } else { Some(false) },
+                        thinking_enabled: thinking_enabled.get_untracked(),
+                        agentic_search_results: agentic_results,
+                        cached_5w1h,
+                    },
+                };
+                if let Err(e) = tauri_bridge::invoke_unit("generate_stream", &args).await {
+                    assistant_content.update(|s| s.push_str(&format!("\n[Error: {e}]")));
+                    is_generating.set(false);
+                }
+            });
+        }
+    };
+
+    let cancel = move |_| {
+        // Immediately update UI state
+        is_generating.set(false);
+        is_searching.set(false);
+        search_results.set(Vec::new());
+        agentic_status.set(None);
+        
+        // Then cancel backend generation
+        #[derive(Serialize)] struct Empty {}
+        spawn_local(async { let _ = tauri_bridge::invoke_unit("cancel_generation", &Empty {}).await; });
+    };
+
+    view! {
+        <div style="display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;">
+
+            // ── Tool Calling UI (Web Search Progress) ───────────────────────────
+            // Only show when we have actual results (not during searching, to avoid flash)
+            <Show when=move || !search_results.get().is_empty()>
+                <div style="
+                    padding:12px 16px;
+                    background:rgba(255,107,43,.05);
+                    border-bottom:1px solid rgba(255,107,43,.15);
+                    animation:slideDown 0.3s ease;
+                ">
+                    <div style="display:flex;flex-direction:column;gap:8px;">
+                        <div style="display:flex;align-items:center;gap:8px;color:var(--text-2);font-size:12px;">
+                            <span style="color:var(--or-3);">"✓"</span>
+                            <span style="font-weight:500;">"Found "{move || search_results.get().len()}" results"</span>
+                            <span style="font-size:10px;color:var(--text-4);">"· Reading sources..."</span>
+                        </div>
+                        // Show links being browsed one by one with staggered animation
+                        <div style="display:flex;flex-direction:column;gap:4px;padding-left:20px;">
+                            {move || {
+                                let results = search_results.get();
+                                results.iter().enumerate().take(5).map(|(i, r)| {
+                                    let url = r.url.clone();
+                                    let title = if r.title.len() > 40 { format!("{}...", &r.title[..37]) } else { r.title.clone() };
+                                    // Stagger the animation delays for each link
+                                    let delay = 0.1 + (i as f32 * 0.15);
+                                    view! {
+                                        <div style=format!(
+                                            "display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-3);animation:fadeInSlide 0.4s ease {}s both;",
+                                            delay
+                                        )>
+                                            <span style="color:var(--or-4);">"📖"</span>
+                                            <a
+                                                href=url.clone()
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                style="
+                                                    color:var(--text-3);
+                                                    text-decoration:none;
+                                                    transition:color .2s;
+                                                    max-width:400px;
+                                                    overflow:hidden;
+                                                    text-overflow:ellipsis;
+                                                    white-space:nowrap;
+                                                "
+                                            >
+                                                {title}
+                                            </a>
+                                            <span style="font-size:9px;color:var(--text-5);">"✓"</span>
+                                        </div>
+                                    }
+                                }).collect::<Vec<_>>()
+                            }}
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // ── Attached Files Panel (above chat) ───────────────────────────────
+            <Show when=move || !attached_files.get().is_empty()>
+                <div style="
+                    padding:8px 16px;
+                    background:rgba(255,255,255,.02);
+                    border-bottom:1px solid var(--border);
+                    display:flex;
+                    align-items:center;
+                    gap:10px;
+                    min-height:44px;
+                ">
+                    <div style="display:flex;align-items:center;gap:6px;flex:1;overflow:hidden;">
+                        // Show first file always
+                        {move || {
+                            let files = attached_files.get();
+                            if let Some(first) = files.first() {
+                                let file_id = first.id.clone();
+                                let file_name = first.name.clone();
+                                let display_name = if file_name.len() > 20 { format!("{}...", &file_name[..17]) } else { file_name.clone() };
+                                view! {
+                                    <div style="
+                                        display:flex;align-items:center;gap:6px;
+                                        padding:6px 10px;border-radius:6px;
+                                        background:rgba(255,107,43,.1);
+                                        border:1px solid rgba(255,107,43,.2);
+                                        font-size:12px;color:var(--text-2);
+                                        flex-shrink:0;
+                                    ">
+                                        <span>{first.file_type.icon()}</span>
+                                        <span>{display_name}</span>
+                                        <button
+                                            style="background:transparent;border:none;color:var(--text-4);cursor:pointer;padding:0;font-size:14px;line-height:1;"
+                                            on:click=move |_| {
+                                                attached_files.update(|files| {
+                                                    files.retain(|f| f.id != file_id);
+                                                });
+                                            }
+                                        >"×"</button>
+                                    </div>
+                                }.into_any()
+                            } else {
+                                view! { <span></span> }.into_any()
+                            }
+                        }}
+                        
+                        // Show count of additional files with toggle
+                        <Show when=move || attached_files.with(|f| f.len() > 1)>
+                            <button
+                                style="
+                                    padding:6px 10px;border-radius:6px;
+                                    background:rgba(255,255,255,.05);
+                                    border:1px solid var(--border);
+                                    font-size:12px;color:var(--text-3);
+                                    cursor:pointer;
+                                    display:flex;align-items:center;gap:4px;
+                                "
+                                on:click=move |_| show_all_files.update(|v| *v = !*v)
+                            >
+                                "+"{move || attached_files.get().len() - 1}" more"
+                                <span style=move || if show_all_files.get() { "transform:rotate(180deg);transition:transform .2s;" } else { "transition:transform .2s;" }>"▼"</span>
+                            </button>
+                        </Show>
+                    </div>
+                    
+                    // Clear all button
+                    <button
+                        style="
+                            padding:6px 12px;border-radius:6px;
+                            background:rgba(239,68,68,.1);
+                            border:1px solid rgba(239,68,68,.2);
+                            font-size:12px;color:#ef4444;
+                            cursor:pointer;
+                            flex-shrink:0;
+                        "
+                        on:click=move |_| attached_files.set(Vec::new())
+                    >
+                        "Clear all"
+                    </button>
+                </div>
+                
+                // Expanded file list (dropdown) - horizontally scrollable
+                <Show when=move || show_all_files.get() && attached_files.with(|f| f.len() > 1)>
+                    <div style="
+                        padding:8px 16px;
+                        background:rgba(255,255,255,.02);
+                        border-bottom:1px solid var(--border);
+                        display:flex;flex-wrap:nowrap;gap:6px;
+                        overflow-x:auto;
+                        animation:slideDown .2s ease;
+                    ">
+                        {move || {
+                            let files = attached_files.get();
+                            files.iter().skip(1).map(|file| {
+                                let file_id = file.id.clone();
+                                let file_name = file.name.clone();
+                                let display_name = if file_name.len() > 20 { format!("{}...", &file_name[..17]) } else { file_name.clone() };
+                                view! {
+                                    <div style="
+                                        display:flex;align-items:center;gap:6px;
+                                        padding:6px 10px;border-radius:6px;
+                                        background:rgba(255,107,43,.1);
+                                        border:1px solid rgba(255,107,43,.2);
+                                        font-size:12px;color:var(--text-2);
+                                        flex-shrink:0;
+                                    ">
+                                        <span>{file.file_type.icon()}</span>
+                                        <span>{display_name}</span>
+                                        <button
+                                            style="background:transparent;border:none;color:var(--text-4);cursor:pointer;padding:0;font-size:14px;line-height:1;"
+                                            on:click=move |_| {
+                                                attached_files.update(|files| {
+                                                    files.retain(|f| f.id != file_id);
+                                                });
+                                            }
+                                        >"×"</button>
+                                    </div>
+                                }
+                            }).collect::<Vec<_>>()
+                        }}
+                    </div>
+                </Show>
+            </Show>
+
+            // ── Message list ──────────────────────────────────────────────────
+            <div style="
+                flex:1;overflow-y:auto;
+                padding:24px;
+                display:flex;flex-direction:column;gap:16px;
+                min-height:0;
+            ">
+                // Empty state - only count non-thinking messages
+                <Show when=move || messages.get().iter().filter(|m| !m.is_thinking).count() == 0>
+                    <div style="
+                        flex:1;display:flex;flex-direction:column;
+                        align-items:center;justify-content:center;
+                        gap:16px;opacity:.6;padding-top:60px;
+                    ">
+                        <div style="
+                            width:56px;height:56px;
+                            display:flex;align-items:center;justify-content:center;
+                        ">
+                            <img src="thefinal.svg" alt="FRUST Logo" style="width:100%;height:100%;object-fit:contain;" />
+                        </div>
+                        <div style="text-align:center;">
+                            <div style="font-size:18px;font-weight:600;color:var(--text-1);margin-bottom:6px;">"Ready to run"</div>
+                            <div style="font-size:13px;color:var(--text-3);">"Load a model from the sidebar, then start chatting."</div>
+                        </div>
+                    </div>
+                </Show>
+
+                // Messages - filter out purely hidden system messages
+                <For
+                    each=move || messages.get().into_iter().enumerate().filter(|(_, m)| !m.is_thinking)
+                    key=|(_, msg)| msg.id.clone()
+                    children=move |(_, msg)| {
+                        let is_user = msg.role == Role::User;
+                        let msg_id_for_cursor = msg.id.clone();
+                        let msg_id_for_think_cursor = msg.id.clone();
+                        
+                        view! {
+                            <div class="fade-in" style=move || if is_user {
+                                "align-self:flex-end;max-width:72%;".to_string()
+                            } else {
+                                "align-self:flex-start;max-width:88%;".to_string()
+                            }>
+                                // Role label
+                                <div style=move || format!(
+                                    "font-size:10px;font-weight:600;letter-spacing:.5px;margin-bottom:5px;{}",
+                                    if is_user { "text-align:right;color:var(--or-3);" } else { "color:var(--text-3);" }
+                                )>
+                                    {if is_user { "YOU" } else { "FRUST" }}
+                                </div>
+                                // Sleek Expandable Thought Process (DeepSeek style)
+                                <Show when=move || !msg.thinking_content.get().is_empty()>
+                                    <details
+                                        // Keep open while generating+thinking, OR if there's content and generation just finished
+                                        prop:open=move || {
+                                            let generating = is_generating.get();
+                                            let thinking = is_thinking.get();
+                                            let has_content = !msg.thinking_content.get().is_empty();
+                                            // Open during active thinking, or keep open if has content
+                                            (generating && thinking) || has_content
+                                        }
+                                        style="margin-bottom:4px;font-size:13px;"
+                                    >
+                                        <summary style="cursor:pointer;color:var(--text-3);font-weight:500;user-select:none;display:flex;align-items:center;gap:6px;outline:none;margin-bottom:8px;">
+                                            <span>"Thinking Process ›"</span>
+                                        </summary>
+                                        <div 
+                                            class=move || if is_generating.get() && is_thinking.get() { "shiny-text" } else { "" }
+                                            style="padding-left:14px;border-left:2px solid rgba(255,255,255,0.1);white-space:pre-wrap;line-height:1.6;font-family:'Inter',sans-serif;color:var(--text-4);"
+                                        >
+                                            {let current_id = msg_id_for_think_cursor.clone();
+                                             move || {
+                                                let is_last = current_id == messages.with(|m| m.last().map(|l| l.id.clone()).unwrap_or_default());
+                                                if is_last && is_generating.get() {
+                                                    if let Some(status) = agentic_status.get() {
+                                                        view! {
+                                                            <div style="margin-bottom:8px;display:flex;align-items:center;gap:8px;color:var(--or-3);font-weight:600;">
+                                                                <div class="dot-live" style="width:6px;height:6px;"></div>
+                                                                <span>{status}</span>
+                                                            </div>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! { <span></span> }.into_any()
+                                                    }
+                                                } else {
+                                                    view! { <span></span> }.into_any()
+                                                }
+                                             }
+                                            }
+                                            {move || sanitize_think_tags(&msg.thinking_content.get())}
+                                            {let current_id = msg_id_for_think_cursor.clone();
+                                             move || {
+                                                let is_last = current_id == messages.with(|m| m.last().map(|l| l.id.clone()).unwrap_or_default());
+                                                if is_last && is_generating.get() && is_thinking.get() {
+                                                    view! { <span class="typing-cursor">""</span> }.into_any()
+                                                } else {
+                                                    view! { <span></span> }.into_any()
+                                                }
+                                            }}
+                                        </div>
+                                    </details>
+                                </Show>
+
+                                // Bubble
+                                {let current_id = msg_id_for_cursor.clone();
+                                 move || {
+                                    let is_last = current_id == messages.with(|m| m.last().map(|l| l.id.clone()).unwrap_or_default());
+                                    let has_content = !msg.content.get().is_empty();
+                                    let has_thinking = !msg.thinking_content.get().is_empty();
+                                    
+                                    if is_user || has_content || (is_last && is_generating.get() && !is_thinking.get() && has_thinking) {
+                                        view! {
+                                            <div style=if is_user {
+                                                "background:linear-gradient(135deg,rgba(255,69,0,.12),rgba(255,140,0,.1));border:1px solid rgba(255,107,43,.2);border-radius:16px 16px 4px 16px;padding:12px 16px;font-size:14px;line-height:1.65;white-space:pre-wrap;word-break:break-word;color:var(--text-1);"
+                                            } else {
+                                                "background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 16px;font-size:14px;line-height:1.65;word-break:break-word;color:var(--text-1);font-family:'JetBrains Mono',monospace;font-size:13px;"
+                                            }>
+                                                {move || {
+                                                    let sanitized = sanitize_think_tags(&msg.content.get());
+                                                    let html = markdown_to_html(&sanitized);
+                                                    view! { <div class="markdown-content" inner_html=html></div> }.into_any()
+                                                }}
+                                                
+                                                // Blinking cursor while generating
+                                                {if !is_user && is_last && is_generating.get() && !is_thinking.get() {
+                                                    view! { <span class="typing-cursor">""</span> }.into_any()
+                                                } else {
+                                                    view! { <span></span> }.into_any()
+                                                }}
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! { <span></span> }.into_any()
+                                    }
+                                 }}
+                            </div>
+                        }
+                    }
+                />
+
+                // Initial loading dots (before first thought or token)
+                <Show when=move || is_generating.get() && !is_thinking.get() && {
+                    messages.with(|m| m.last().map(|l| l.role == Role::Assistant && l.content.get().is_empty() && l.thinking_content.get().is_empty()).unwrap_or(false))
+                }>
+                    <div style="align-self:flex-start;" class="fade-in">
+                        <div style="font-size:10px;font-weight:600;letter-spacing:.5px;margin-bottom:5px;color:var(--text-3);">"FRUST"</div>
+                        <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 18px;display:flex;gap:5px;align-items:center;">
+                            <span class="typing-dot" style="background:var(--or-2);animation-delay:0s;"></span>
+                            <span class="typing-dot" style="background:var(--or-3);animation-delay:.24s;"></span>
+                            <span class="typing-dot" style="background:var(--or-4);animation-delay:.48s;"></span>
+                        </div>
+                    </div>
+                </Show>
+            </div>
+
+            // ── Stats strip ───────────────────────────────────────────────────
+            <Show when=move || !gen_stats.get().is_empty()>
+                <div style="
+                    flex-shrink:0;
+                    padding:6px 24px;
+                    font-size:11px;font-family:'JetBrains Mono',monospace;
+                    color:var(--text-3);
+                    background:rgba(255,107,43,.04);
+                    border-top:1px solid rgba(255,107,43,.1);
+                ">
+                    {move || gen_stats.get()}
+                </div>
+            </Show>
+
+            // ── Input row ─────────────────────────────────────────────────────
+            <div style="
+                flex-shrink:0;
+                padding:16px 20px;
+                border-top:1px solid var(--border);
+                background:rgba(12,14,21,0.8);
+                backdrop-filter:blur(12px);
+            ">
+                // Mode toggle row (Fast/Thinking) above input
+                <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center;">
+                    <button
+                        id="mode-fast"
+                        title="Fast mode — quicker responses without reasoning"
+                        style=move || format!("
+                            padding:6px 14px;border-radius:var(--radius-md);
+                            border:1px solid {};
+                            background:{};
+                            cursor:pointer;font-size:13px;font-weight:500;
+                            color:{};
+                            transition:all .2s ease;
+                        ",
+                            if !thinking_enabled.get() { "rgba(59,130,246,.5)" } else { "var(--border)" },
+                            if !thinking_enabled.get() { "rgba(59,130,246,.15)" } else { "transparent" },
+                            if !thinking_enabled.get() { "#3b82f6" } else { "var(--text-muted)" },
+                        )
+                        on:click=move |_| thinking_enabled.set(false)
+                    >
+                        "Fast"
+                    </button>
+                    <button
+                        id="mode-thinking"
+                        title=move || if context_config.get().thinking_supported {
+                            "Thinking mode — reasoning with step-by-step analysis"
+                        } else {
+                            "Thinking not supported by this model"
+                        }
+                        style=move || format!("
+                            padding:6px 14px;border-radius:var(--radius-md);
+                            border:1px solid {};
+                            background:{};
+                            cursor:{};
+                            font-size:13px;font-weight:500;
+                            color:{};
+                            transition:all .2s ease;
+                            opacity:{};
+                        ",
+                            if thinking_enabled.get() && context_config.get().thinking_supported { "rgba(255,107,43,.4)" } else { "var(--border)" },
+                            if thinking_enabled.get() && context_config.get().thinking_supported { "rgba(255,107,43,.12)" } else { "transparent" },
+                            if context_config.get().thinking_supported { "pointer" } else { "not-allowed" },
+                            if thinking_enabled.get() && context_config.get().thinking_supported { "#ff6b2b" } else { "var(--text-muted)" },
+                            if context_config.get().thinking_supported { "1" } else { "0.5" },
+                        )
+                        on:click=move |_| {
+                            if context_config.get().thinking_supported {
+                                thinking_enabled.set(true);
+                            }
+                        }
+                    >
+                        {move || if context_config.get().thinking_supported { "Thinking" } else { "Thinking (not supported)" }}
+                    </button>
+                </div>
+                
+                // Input area with plus button and textarea
+                <div style="display:flex;gap:10px;align-items:flex-end;">
+                    // Plus button for file uploads with dropdown menu
+                    <div style="position:relative;">
+                        <button
+                            id="upload-btn"
+                            title=move || {
+                                let mid = model_id.get();
+                                if let Some(info) = crate::components::settings::get_model_info(&mid) {
+                                    if info.supports_multimodal() {
+                                        "Attach images, videos, or files"
+                                    } else {
+                                        "Attach files (text extraction only)"
+                                    }
+                                } else {
+                                    "Attach files"
+                                }
+                            }
+                            style=move || {
+                                let mid = model_id.get();
+                                let has_multimodal = crate::components::settings::get_model_info(&mid)
+                                    .map(|i| i.supports_multimodal())
+                                    .unwrap_or(false);
+                                format!(
+                                    "width:44px;height:44px;border-radius:var(--radius-md);
+                                    border:1px solid {};
+                                    background:{};
+                                    cursor:pointer;font-size:20px;
+                                    display:flex;align-items:center;justify-content:center;
+                                    transition:all .2s ease;
+                                    flex-shrink:0;
+                                    color:{};",
+                                    if show_attach_menu.get() { "var(--or-3)" } else { "var(--border)" },
+                                    if show_attach_menu.get() { "rgba(255,107,43,.1)" } else { "transparent" },
+                                    if has_multimodal { "var(--or-3)" } else { "var(--text-muted)" },
+                                )
+                            }
+                            on:click=move |_| {
+                                show_attach_menu.update(|v| *v = !*v);
+                            }
+                        >
+                            {move || if attached_files.get().is_empty() { "+" } else { "📎" }}
+                        </button>
+                        
+                        // Dropdown menu for attachments
+                        <Show when=move || show_attach_menu.get()>
+                            <div style="
+                                position:absolute;bottom:50px;left:0;
+                                min-width:200px;
+                                background:rgba(18,20,28,0.98);
+                                border:1px solid rgba(255,255,255,0.15);
+                                border-radius:var(--radius-md);
+                                box-shadow:0 12px 48px rgba(0,0,0,.8);
+                                z-index:1000;
+                                overflow:hidden;
+                                backdrop-filter:blur(16px);
+                            ">
+                                // Model capabilities indicator
+                                {move || {
+                                    let mid = model_id.get();
+                                    if let Some(info) = crate::components::settings::get_model_info(&mid) {
+                                        if info.supports_multimodal() {
+                                            view! {
+                                                <div style="padding:10px 14px;font-size:11px;color:var(--or-3);background:rgba(255,107,43,.1);border-bottom:1px solid rgba(255,255,255,0.1);font-weight:500;">
+                                                    "🖼️ Multimodal model — images/videos supported"
+                                                </div>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <div style="padding:10px 14px;font-size:11px;color:#f59e0b;background:rgba(245,158,11,.1);border-bottom:1px solid rgba(255,255,255,0.1);font-weight:500;">
+                                                    "📄 Text extraction only — no vision support"
+                                                </div>
+                                            }.into_any()
+                                        }
+                                    } else {
+                                        view! { <span></span> }.into_any()
+                                    }
+                                }}
+                                
+                                // Attachment options
+                                <button
+                                    style="width:100%;padding:10px 12px;text-align:left;font-size:12px;color:var(--text-2);background:transparent;border:none;cursor:pointer;display:flex;align-items:center;gap:10px;"
+                                    on:click=move |_| {
+                                        show_attach_menu.set(false);
+                                        frust_trigger_file_input("file-input-image");
+                                    }
+                                >
+                                    <span style="font-size:16px;">"🖼️"</span>
+                                    <span>"Upload Image"</span>
+                                    {move || {
+                                        let mid = model_id.get();
+                                        if let Some(info) = crate::components::settings::get_model_info(&mid) {
+                                            if !info.capabilities.vision {
+                                                view! {
+                                                    <span style="font-size:9px;margin-left:auto;padding:2px 6px;border-radius:8px;background:rgba(255,255,255,.05);color:var(--text-4);">
+                                                        "Text only"
+                                                    </span>
+                                                }.into_any()
+                                            } else {
+                                                view! { <span></span> }.into_any()
+                                            }
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }
+                                    }}
+                                </button>
+                                
+                                <button
+                                    style="width:100%;padding:10px 12px;text-align:left;font-size:12px;color:var(--text-2);background:transparent;border:none;cursor:pointer;display:flex;align-items:center;gap:10px;"
+                                    on:click=move |_| {
+                                        show_attach_menu.set(false);
+                                        frust_trigger_file_input("file-input-video");
+                                    }
+                                >
+                                    <span style="font-size:16px;">"🎬"</span>
+                                    <span>"Upload Video"</span>
+                                    {move || {
+                                        let mid = model_id.get();
+                                        if let Some(info) = crate::components::settings::get_model_info(&mid) {
+                                            if !info.capabilities.video {
+                                                view! {
+                                                    <span style="font-size:9px;margin-left:auto;padding:2px 6px;border-radius:8px;background:rgba(255,255,255,.05);color:var(--text-4);">
+                                                        "Not supported"
+                                                    </span>
+                                                }.into_any()
+                                            } else {
+                                                view! { <span></span> }.into_any()
+                                            }
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }
+                                    }}
+                                </button>
+                                
+                                <button
+                                    style="width:100%;padding:10px 12px;text-align:left;font-size:12px;color:var(--text-2);background:transparent;border:none;cursor:pointer;display:flex;align-items:center;gap:10px;"
+                                    on:click=move |_| {
+                                        show_attach_menu.set(false);
+                                        frust_trigger_file_input("file-input-document");
+                                    }
+                                >
+                                    <span style="font-size:16px;">"📄"</span>
+                                    <span>"Upload Document"</span>
+                                    <span style="font-size:9px;margin-left:auto;padding:2px 6px;border-radius:8px;background:rgba(34,197,94,.1);color:#22c55e;">
+                                        "Available"
+                                    </span>
+                                </button>
+                                
+                                <div style="height:1px;background:var(--border);"></div>
+                                
+                                <button
+                                    style="width:100%;padding:10px 12px;text-align:left;font-size:12px;color:var(--text-2);background:transparent;border:none;cursor:pointer;display:flex;align-items:center;gap:10px;"
+                                    on:click=move |_| {
+                                        show_attach_menu.set(false);
+                                        frust_trigger_file_input("file-input-code");
+                                    }
+                                >
+                                    <span style="font-size:16px;">"💻"</span>
+                                    <span>"Upload Code File"</span>
+                                    <span style="font-size:9px;margin-left:auto;padding:2px 6px;border-radius:8px;background:rgba(34,197,94,.1);color:#22c55e;">
+                                        "Available"
+                                    </span>
+                                </button>
+                            </div>
+                        </Show>
+                    </div>
+                    
+                    <textarea
+                        id="chat_input"
+                        rows=1
+                        placeholder=move || if model_loaded.get() { "Message FRUST..." } else { "Load a model first..." }
+                        style="flex:1;min-height:44px;max-height:140px;padding:11px 14px;font-family:Inter,sans-serif;font-size:14px;border-radius:var(--radius-md);"
+                        prop:value=move || input_text.get()
+                        prop:disabled=move || !model_loaded.get()
+                        on:input=move |e| {
+                            let el: web_sys::HtmlTextAreaElement = event_target(&e);
+                            input_text.set(el.value());
+                        }
+                        on:keydown={
+                            let send = send.clone();
+                            move |e: web_sys::KeyboardEvent| {
+                                if e.key() == "Enter" && !e.shift_key() {
+                                    e.prevent_default();
+                                    send();
+                                }
+                            }
+                        }
+                    />
+
+                    <Show
+                        when=move || is_generating.get()
+                        fallback={
+                            let send = send.clone();
+                            move || view! {
+                                <button
+                                    id="send_btn"
+                                    class="btn"
+                                    style="min-width:80px;height:44px;background:var(--or-3);color:white;border:none;border-radius:var(--radius-md);cursor:pointer;font-weight:600;"
+                                    on:click={
+                                        let send = send.clone();
+                                        move |_| send()
+                                    }
+                                    prop:disabled=move || !model_loaded.get()
+                                >"Send"</button>
+                            }
+                        }
+                    >
+                        <button
+                            id="cancel_btn"
+                            class="btn"
+                            style="min-width:80px;height:44px;background:#ef4444;color:white;border:none;border-radius:var(--radius-md);cursor:pointer;font-weight:600;"
+                            on:click=cancel
+                        >"Stop"</button>
+                    </Show>
+                </div>
+            </div>
+            
+            // Hidden file inputs for file uploads (using JS interop) - multiple selection enabled
+            <input type="file" id="file-input-image" accept="image/*" multiple style="display:none;" />
+            <input type="file" id="file-input-video" accept="video/*" multiple style="display:none;" />
+            <input type="file" id="file-input-document" accept=".pdf,.doc,.docx,.txt,.md,.rtf,.odt" multiple style="display:none;" />
+            <input type="file" id="file-input-code" accept=".rs,.js,.ts,.py,.java,.c,.cpp,.h,.hpp,.cs,.go,.rb,.php,.swift,.kt,.scala,.lua,.pl,.sh,.json,.yaml,.yml,.toml,.xml,.html,.css,.sql" multiple style="display:none;" />
+        </div>
+    }
+}
