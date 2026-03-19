@@ -65,6 +65,32 @@ impl Default for ContextConfig {
     }
 }
 
+/// Web search configuration for the search cog
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchConfig {
+    /// Maximum number of search results to fetch
+    pub max_results: usize,
+    /// Search request timeout in seconds
+    pub search_timeout_secs: u64,
+    /// Page fetch timeout in seconds (for enrichment)
+    pub fetch_timeout_secs: u64,
+    /// Number of top results to enrich with page content
+    pub enrich_top_n: usize,
+    /// Enable safe search mode
+    pub safe_search: bool,
+}
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            max_results: 7,
+            search_timeout_secs: 5,
+            fetch_timeout_secs: 4,
+            enrich_top_n: 3,
+            safe_search: false,
+        }
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let model_loaded  = RwSignal::new(false);
@@ -74,6 +100,7 @@ pub fn App() -> impl IntoView {
     let is_generating = RwSignal::new(false);
     let sparsity      = RwSignal::new(SparsityConfig::default());
     let sampling      = RwSignal::new(SamplingParams::default());
+    let use_custom_sampling = RwSignal::new(false);  // Toggle for custom sampling
     let context_config = RwSignal::new(ContextConfig::default());
     let thinking_enabled = RwSignal::new(true);
     
@@ -87,6 +114,12 @@ pub fn App() -> impl IntoView {
             cog_type: CogType::ToolProvider,
         },
     ]);
+    
+    // Autopilot mode
+    let autopilot_enabled = RwSignal::new(false);
+    
+    // Web search configuration
+    let web_search_config = RwSignal::new(WebSearchConfig::default());
 
     view! {
         <div style="position:relative;z-index:1;display:flex;flex-direction:column;height:100vh;overflow:hidden;background:#0c0e15;">
@@ -95,6 +128,7 @@ pub fn App() -> impl IntoView {
             <header style="flex-shrink:0;height:52px;display:flex;align-items:center;justify-content:space-between;padding:0 20px;background:rgba(12,14,21,0.9);border-bottom:1px solid rgba(255,255,255,0.07);backdrop-filter:blur(20px);">
                 <div style="display:flex;align-items:center;gap:12px;">
                     <span class="glow-text" style="font-size:18px;font-weight:800;letter-spacing:-.3px;">"FRUST"</span>
+                    <span style="font-size:11px;color:rgba(255,255,255,0.4);font-family:'JetBrains Mono',monospace;letter-spacing:1px;margin-top:2px;user-select:none;">"INFERENCE ENGINE"</span>
                 </div>
                 <StatsBar />
                 <div style="display:flex;align-items:center;gap:8px;">
@@ -115,8 +149,11 @@ pub fn App() -> impl IntoView {
                         model_status=model_status
                         sparsity=sparsity
                         sampling=sampling
+                        use_custom_sampling=use_custom_sampling
                         context_config=context_config
                         cogs=cogs
+                        autopilot_enabled=autopilot_enabled
+                        web_search_config=web_search_config
                     />
                 </aside>
                 <main style="flex:1;display:flex;flex-direction:column;overflow:hidden;min-height:0;">
@@ -126,10 +163,12 @@ pub fn App() -> impl IntoView {
                         model_loaded=model_loaded
                         sparsity=sparsity
                         sampling=sampling
+                        use_custom_sampling=use_custom_sampling
                         context_config=context_config
                         thinking_enabled=thinking_enabled
                         model_id=model_id
                         cogs=cogs
+                        web_search_config=web_search_config
                     />
                 </main>
             </div>

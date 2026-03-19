@@ -24,6 +24,7 @@ mod memory_manager;
 mod model;
 mod models;
 mod quantized_kv;
+mod router;
 mod search;
 mod state;
 mod stats;
@@ -142,7 +143,7 @@ async fn generate_stream(
                     .replace("< /think", "")
                     .replace("<search_context>", "")
                     .replace("</search_context>", "");
-                if clean.trim().is_empty() {
+                if clean.is_empty() {
                     continue; // Drop empty tokens
                 }
                 StreamEvent::Token { text: clean }
@@ -348,6 +349,14 @@ async fn web_search(query: String, max_results: Option<usize>) -> Result<Vec<sea
     Ok(results)
 }
 
+/// Classify a prompt using the Router's Reflex classifier.
+/// Returns a RouterDecision with category, confidence, and recommended model.
+#[tauri::command]
+async fn router_classify(prompt: String) -> Result<router::RouterDecision, String> {
+    let router = router::Router::new();
+    Ok(router.classify(&prompt))
+}
+
 // ─── App Bootstrap ────────────────────────────────────────────────────────────
 
 fn main() {
@@ -374,6 +383,7 @@ fn main() {
             get_cache_size,
             change_cache_directory,
             web_search,
+            router_classify,
         ])
         .run(tauri::generate_context!())
         .expect("FRUST failed to start");

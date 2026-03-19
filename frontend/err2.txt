@@ -1,0 +1,128 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+warning: unused doc comment
+   --> frontend\src\components\chat.rs:184:1
+    |
+184 | / /// Buffer of text waiting to be revealed character by character.
+185 | | /// Incoming tokens are pushed here; a JS interval drains chars smoothly.
+    | |_------------------------------------------------------------------------^
+    |   |
+    |   rustdoc does not generate documentation for macro invocations
+    |
+    = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+    = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::cell::RefCell`
+  --> frontend\src\webgpu\mod.rs:12:5
+   |
+12 | use std::cell::RefCell;
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `size` and `preview` are never read
+  --> frontend\src\components\chat.rs:48:9
+   |
+44 | pub struct AttachedFile {
+   |            ------------ fields in this struct
+...
+48 |     pub size: u64,
+   |         ^^^^
+49 |     pub preview: Option<String>, // Base64 preview for images
+   |         ^^^^^^^
+   |
+   = note: `AttachedFile` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `snippet` is never read
+  --> frontend\src\components\chat.rs:58:9
+   |
+55 | pub struct SearchResultItem {
+   |            ---------------- field in this struct
+...
+58 |     pub snippet: String,
+   |         ^^^^^^^
+   |
+   = note: `SearchResultItem` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: struct `ToolCallState` is never constructed
+  --> frontend\src\components\chat.rs:62:12
+   |
+62 | pub struct ToolCallState {
+   |            ^^^^^^^^^^^^^
+
+warning: variant `Other` is never constructed
+  --> frontend\src\components\chat.rs:74:5
+   |
+69 | pub enum FileType {
+   |          -------- variant in this enum
+...
+74 |     Other,
+   |     ^^^^^
+   |
+   = note: `FileType` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: associated function `from_mime` is never used
+  --> frontend\src\components\chat.rs:78:12
+   |
+77 | impl FileType {
+   | ------------- associated function in this implementation
+78 |     pub fn from_mime(mime: &str) -> Self {
+   |            ^^^^^^^^^
+
+warning: field `token_count` is never read
+   --> frontend\src\components\chat.rs:112:9
+    |
+105 | pub struct ChatMessage {
+    |            ----------- field in this struct
+...
+112 |     pub token_count: RwSignal<usize>,
+    |         ^^^^^^^^^^^
+    |
+    = note: `ChatMessage` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: field `dms_stats` is never read
+   --> frontend\src\components\chat.rs:167:9
+    |
+162 |     Done  {
+    |     ---- field in this variant
+...
+167 |         dms_stats: Option<DmsStats>,
+    |         ^^^^^^^^^
+    |
+    = note: `StreamEvent` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `current_tokens`, `total_processed`, `total_evicted`, `summary_tokens`, `memory_mb`, and `trash_buffer_size` are never read
+   --> frontend\src\components\chat.rs:174:5
+    |
+173 | struct DmsStats {
+    |        -------- fields in this struct
+174 |     current_tokens: usize,
+    |     ^^^^^^^^^^^^^^
+175 |     total_processed: usize,
+    |     ^^^^^^^^^^^^^^^
+176 |     total_evicted: usize,
+    |     ^^^^^^^^^^^^^
+177 |     summary_tokens: usize,
+    |     ^^^^^^^^^^^^^^
+178 |     memory_mb: f64,
+    |     ^^^^^^^^^
+179 |     trash_buffer_size: usize,
+    |     ^^^^^^^^^^^^^^^^^
+    |
+    = note: `DmsStats` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: field `ram_pressure_pct` is never read
+  --> frontend\src\components\stats_bar.rs:18:9
+   |
+11 | pub struct SystemStats {
+   |            ----------- field in this struct
+...
+18 |     pub ram_pressure_pct: f64,
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: `SystemStats` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: `frust-frontend` (bin "frust-frontend") generated 11 warnings (run `cargo fix --bin "frust-frontend" -p frust-frontend` to apply 1 suggestion)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.96s

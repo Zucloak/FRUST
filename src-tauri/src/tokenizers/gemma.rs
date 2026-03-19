@@ -10,6 +10,7 @@ use anyhow::Result;
 use tokenizers::{Tokenizer, AddedToken};
 use tokenizers::models::unigram::Unigram;
 use tokenizers::decoders::metaspace::{Metaspace, PrependScheme};
+use tokenizers::pre_tokenizers::metaspace::Metaspace as PreMetaspace;
 
 use super::TokenizerBuilder;
 
@@ -49,6 +50,12 @@ impl TokenizerBuilder for GemmaTokenizerBuilder {
         
         let mut tok = Tokenizer::new(unigram);
         
+        // Add Metaspace pre_tokenizer to ensure spaces in prompts are converted to ▁
+        // WITHOUT THIS: The Unigram model receives literal spaces and encodes them wildly,
+        // causing massive out-of-distribution instruction breakdowns.
+        let pre_decoder = PreMetaspace::new('▁', PrependScheme::First, true);
+        tok.with_pre_tokenizer(Some(pre_decoder));
+
         // Add Metaspace decoder to handle ▁ (U+2581) space prefixes properly
         // This is CRITICAL for Gemma models which use SentencePiece-style tokenization
         // The ▁ character (U+2581) should be converted to spaces
@@ -104,6 +111,26 @@ impl TokenizerBuilder for GemmaTokenizerBuilder {
                 }
                 Err(e) => tracing::warn!("[DIAG] Test encode failed: {:?}", e),
             }
+            
+            // Test newline handling
+            match tok.encode("Hello\nWorld\n\n- Item 1\n- Item 2", true) {
+                Ok(encoding) => {
+                    tracing::info!("[DIAG] Test encode with newlines: {:?}", encoding.get_ids());
+                    match tok.decode(encoding.get_ids(), false) {
+                        Ok(decoded) => tracing::info!("[DIAG] Round-trip decode with newlines: {:?}", decoded),
+                        Err(e) => tracing::warn!("[DIAG] Round-trip decode with newlines failed: {:?}", e),
+                    }
+                }
+                Err(e) => tracing::warn!("[DIAG] Test encode with newlines failed: {:?}", e),
+            }
+            
+            // Check if there are newline tokens in the vocabulary
+            let newline_tokens: Vec<(usize, &String)> = tokens.iter()
+                .enumerate()
+                .filter(|(_, t)| t.contains('\n') || t.as_str() == "\n" || t.contains("\\n"))
+                .take(10)
+                .collect();
+            tracing::info!("[DIAG] Newline tokens in vocab (first 10): {:?}", newline_tokens);
         }
         
         tracing::info!("Gemma Unigram tokenizer built successfully");

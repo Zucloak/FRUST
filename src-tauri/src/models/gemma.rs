@@ -50,9 +50,9 @@ impl ModelFamily for GemmaModelFamily {
                 "Gemma 3 1B, ultra-fast inference",
                 PromptTemplate::Gemma,
             ).with_sampling(SamplingParams {
-                temperature: 0.7,
-                top_p: 0.9,
-                top_k: 50,
+                temperature: 0.0,  // Greedy sampling - fixes garbage token issue
+                top_p: 1.0,        // Not used with temp=0
+                top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.2,  // Higher penalty for small model
             }),
             
@@ -68,9 +68,9 @@ impl ModelFamily for GemmaModelFamily {
                 "Gemma 3 4B, balanced performance",
                 PromptTemplate::Gemma,
             ).with_sampling(SamplingParams {
-                temperature: 0.7,
-                top_p: 0.9,
-                top_k: 50,
+                temperature: 0.0,  // Greedy sampling - fixes garbage token issue
+                top_p: 1.0,        // Not used with temp=0
+                top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.15,  // Moderate penalty for 4B model
             }),
             
@@ -86,9 +86,9 @@ impl ModelFamily for GemmaModelFamily {
                 "Gemma 3 27B, flagship multimodal",
                 PromptTemplate::Gemma,
             ).with_sampling(SamplingParams {
-                temperature: 0.7,
-                top_p: 0.9,
-                top_k: 50,
+                temperature: 0.0,  // Greedy sampling - fixes garbage token issue
+                top_p: 1.0,        // Not used with temp=0
+                top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.1,  // Standard penalty for flagship model
             }),
         ]

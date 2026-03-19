@@ -10,7 +10,7 @@
 //! ## Recommended Settings
 //! - Temperature: 0.7 (balanced creativity/coherence)
 //! - Top-P: 0.9 (good for most tasks)
-//! - Repetition Penalty: 1.1 (slight penalty to prevent loops)
+//! - Repetition Penalty: 1.0 (Critical: BPE models drop spaces if > 1.0)
 
 use super::{ModelConfig, ModelFamily};
 use crate::inference::PromptTemplate;
@@ -36,7 +36,12 @@ impl ModelFamily for QwenModelFamily {
                 "0.5B",
                 "Ultra-light, fastest responses",
                 PromptTemplate::ChatML,
-            ),
+            ).with_sampling(SamplingParams {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                repetition_penalty: 1.0,
+            }),
             
             ModelConfig::new(
                 "Qwen 2.5 1.5B Instruct",
@@ -48,7 +53,12 @@ impl ModelFamily for QwenModelFamily {
                 "1.5B",
                 "Balanced speed & quality",
                 PromptTemplate::ChatML,
-            ),
+            ).with_sampling(SamplingParams {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                repetition_penalty: 1.0,
+            }),
             
             ModelConfig::new(
                 "Qwen 2.5 3B Instruct",
@@ -60,7 +70,12 @@ impl ModelFamily for QwenModelFamily {
                 "3B",
                 "Higher quality reasoning",
                 PromptTemplate::ChatML,
-            ),
+            ).with_sampling(SamplingParams {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                repetition_penalty: 1.0,
+            }),
             
             // === Qwen 2.5 Coder Series ===
             ModelConfig::new(

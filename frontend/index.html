@@ -424,20 +424,26 @@
       }
     }
 
-    /* ── Shiny Shimmering Text ─────────────────────────────────────── */
-    .shiny-text {
-      background: linear-gradient(90deg, var(--text-3) 0%, #ffffff 50%, var(--text-3) 100%);
-      background-size: 200% auto;
-      color: transparent !important;
-      -webkit-background-clip: text;
-      background-clip: text;
-      animation: shine 3s linear infinite;
+    /* ── Thinking Shimmer (visible text with animated glow) ────────── */
+    .thinking-shimmer {
+      position: relative;
+      border-left: 2px solid var(--or-3) !important;
+      animation: thinking-border-glow 2s ease-in-out infinite;
+    }
+    @keyframes thinking-border-glow {
+      0%, 100% { border-left-color: var(--or-3); box-shadow: -4px 0 12px -4px rgba(255,107,43,0.3); }
+      50% { border-left-color: var(--or-4); box-shadow: -4px 0 20px -4px rgba(255,179,71,0.5); }
     }
 
-    @keyframes shine {
-      to {
-        background-position: 200% center;
-      }
+    /* ── Search source cycling ─────────────────────────────────────── */
+    @keyframes source-scan {
+      0%   { opacity: 0; transform: translateX(-8px); }
+      15%  { opacity: 1; transform: translateX(0); }
+      85%  { opacity: 1; transform: translateX(0); }
+      100% { opacity: 0; transform: translateX(8px); }
+    }
+    .source-cycle {
+      animation: source-scan 2.5s ease-in-out infinite;
     }
 
     /* ── Pulse animation for loading bar ───────────────────────────── */
@@ -577,6 +583,15 @@
     }
     .markdown-content a:hover {
       text-decoration: underline;
+    }
+
+    /* ── Accordion Arrows ────────────────────────────────────────────── */
+    .accordion-arrow {
+      transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+      transform: rotate(-90deg);
+    }
+    details[open] > summary .accordion-arrow {
+      transform: rotate(0deg);
     }
   </style>
 </head>

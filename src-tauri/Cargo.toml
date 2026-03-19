@@ -2,6 +2,7 @@
 name    = "frust-backend"
 version = "0.1.0"
 edition = "2021"
+default-run = "frust-backend"
 
 # ─── Tauri requires this exact binary name ────────────────────────────────────
 [[bin]]

@@ -242,6 +242,9 @@ pub struct GenerateRequest {
     /// Cached 5W1H reasoning from IndexedDB to skip the router phase
     #[serde(default)]
     pub cached_5w1h: Option<String>,
+    /// Whether to use custom sampling params (true) or model defaults (false)
+    #[serde(default)]
+    pub use_custom_sampling: bool,
 }
 
 fn default_thinking_enabled() -> bool { true }
@@ -258,6 +261,7 @@ impl Default for GenerateRequest {
             thinking_enabled: true,
             agentic_search_results: None,
             cached_5w1h: None,
+            use_custom_sampling: false,
         }
     }
 }
@@ -272,11 +276,17 @@ pub struct InferenceEngine {
     pub(crate) handle: ModelHandle,
     seqlen_offset: usize,
     pub model_id: String,
+    /// Model-specific default sampling parameters (from model config)
+    default_sampling: Option<SamplingParams>,
 }
 
 impl InferenceEngine {
     /// Build an engine from a loaded `ModelHandle` and a `SparsityConfig`.
     pub fn new(handle: ModelHandle, sparsity: SparsityConfig, model_id: String) -> Self {
+        // Get model-specific default sampling from the model catalog
+        let default_sampling = crate::models::find_model(&model_id)
+            .and_then(|m| m.default_sampling);
+        
         // Convert SparsityConfig to DmsConfig for the thinking process
         let dms_config = DmsConfig {
             enabled: sparsity.enabled,
@@ -310,6 +320,7 @@ impl InferenceEngine {
             },
             seqlen_offset: 0,
             model_id,
+            default_sampling,
         }
     }
 
@@ -344,6 +355,29 @@ impl InferenceEngine {
     ) -> Result<()> {
         let tokenizer = &self.handle.tokenizer;
         let device    = &self.handle.device;
+        
+        // Apply sampling based on use_custom_sampling flag:
+        // - If use_custom_sampling is true: use the request's sampling params (user override)
+        // - If use_custom_sampling is false: use model-specific defaults if available
+        let sampling = if req.use_custom_sampling {
+            tracing::info!(
+                "[SAMPLING] Using custom params: temp={}, top_p={}, top_k={}, rep_penalty={}",
+                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty
+            );
+            req.sampling.clone()
+        } else if let Some(ref default) = self.default_sampling {
+            tracing::info!(
+                "[SAMPLING] Using model defaults: temp={}, top_p={}, top_k={}, rep_penalty={}",
+                default.temperature, default.top_p, default.top_k, default.repetition_penalty
+            );
+            default.clone()
+        } else {
+            tracing::info!(
+                "[SAMPLING] Using global defaults: temp={}, top_p={}, top_k={}, rep_penalty={}",
+                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty
+            );
+            req.sampling.clone()
+        };
         
         // Log sparsity config for debugging
         tracing::info!("[SPARSITY] enabled={}, eviction_ratio={}, prune_interval={}",
@@ -489,52 +523,49 @@ impl InferenceEngine {
             }
             PromptTemplate::Gemma => {
                 // Gemma 3 format: <bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n
-                // NOTE: Gemma 3 uses <bos> at the start and the assistant role is "model"
-                // The model name in the turn tag is "model", not "assistant"
-                
-                // Start with BOS token for Gemma 3
+                // Gemma models DO NOT natively support a <start_of_turn>system role.
+                // System instructions MUST be prepended to the first user turn.
                 chat_prompt.push_str("<bos>");
                 
-                // System prompt incorporated into first user message
                 let system_prefix = if search_context_block.is_empty() {
                     "You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\n"
                 } else {
-                    "You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\nContext:\n"
+                    &format!("You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\nContext:\n{}\n\n", search_context_block)
                 };
+
+                let mut is_first_user_turn = true;
 
                 // Add conversation history
                 for (role, content) in &req.history {
                     match role.as_str() {
                         "user" => {
                             chat_prompt.push_str("<start_of_turn>user\n");
+                            if is_first_user_turn {
+                                chat_prompt.push_str(&system_prefix);
+                                is_first_user_turn = false;
+                            }
                             chat_prompt.push_str(content);
                             chat_prompt.push_str("<end_of_turn>\n");
                         }
                         "assistant" => {
-                            // Strip ALL think/search_context tags from history to keep context clean
                             let clean = strip_think_tags(content);
                             let clean = strip_search_context_tags(&clean);
                             chat_prompt.push_str("<start_of_turn>model\n");
                             chat_prompt.push_str(&clean);
                             chat_prompt.push_str("<end_of_turn>\n");
                         }
-                        _ => {} // Skip unknown roles
+                        _ => {}
                     }
                 }
 
-                // Add current user message with system prefix if this is the first message
+                // Add current user message
                 chat_prompt.push_str("<start_of_turn>user\n");
-                if req.history.is_empty() {
-                    chat_prompt.push_str(system_prefix);
-                    if !search_context_block.is_empty() {
-                        chat_prompt.push_str(&search_context_block);
-                        chat_prompt.push_str("\n\n");
-                    }
+                if is_first_user_turn {
+                    chat_prompt.push_str(&system_prefix);
                 }
                 chat_prompt.push_str(&req.prompt);
                 chat_prompt.push_str("<end_of_turn>\n");
 
-                // Model prefix for response - DON'T add newline after "model" to avoid confusing the model
                 chat_prompt.push_str("<start_of_turn>model\n");
             }
         }
@@ -548,8 +579,12 @@ impl InferenceEngine {
             .map_err(|e| anyhow::anyhow!("Tokenizer error: {e}"))?;
         let prompt_ids = encoding.get_ids();
         
-        // Diagnostic: log first 20 token IDs and their decoded text
+        // Diagnostic: log first 20 token IDs and their decoded text to file
         tracing::info!("[CONTEXT] First 20 prompt token IDs: {:?}", &prompt_ids[..prompt_ids.len().min(20)]);
+        let _ = std::fs::write(
+            "C:\\Users\\User\\.gemini\\antigravity\\scratch\\frust\\src-tauri\\frust_debug.log",
+            format!("PROMPT: {}\n\nTOKENS: {:?}", chat_prompt, prompt_ids)
+        );
 
         // ── Prefill ────────────────────────────────────────────────────────
         let prefix_tensor = Tensor::from_slice(prompt_ids, (1, prompt_ids.len()), device)
@@ -588,7 +623,7 @@ impl InferenceEngine {
             );
         }
 
-        let first_token = sample_next_token_with_repetition(&prefill_logits, &req.sampling, &[])
+        let first_token = sample_next_token_with_repetition(&prefill_logits, &sampling, &[])
             .context("sampling first token from prefill")?;
 
         tracing::info!("[DIAG] First token sampled: id={}", first_token);
@@ -680,7 +715,7 @@ impl InferenceEngine {
                 );
             }
 
-            let next_token = sample_next_token_with_repetition(&logits, &req.sampling, &generated_tokens)
+            let next_token = sample_next_token_with_repetition(&logits, &sampling, &generated_tokens)
                 .context("sampling next token")?;
             
             // Track for repetition penalty
@@ -737,7 +772,7 @@ impl InferenceEngine {
                 tracing::info!("[DIAG] After sanitize: clean={:?}", clean);
             }
             
-            if !clean.trim().is_empty() {
+            if !clean.is_empty() {
                 let stripped = strip_response_prefix(&clean, &mut prefix_stripped);
                 
                 // Diagnostic: show what strip_response_prefix does
@@ -1387,6 +1422,65 @@ fn sanitize_output_text(text: &str) -> String {
     // NOTE: The decoder should already handle this, but we keep this as a fallback
     // for any edge cases where raw tokens slip through.
     let mut clean = text.replace('Ġ', " ").replace('▁', " ");
+    
+    // Handle byte fallback tokens like <0x20> (space), <0x0A> (newline), etc.
+    // These appear when the tokenizer uses byte-level encoding for unknown characters
+    // Simple manual implementation without regex dependency
+    for (byte_hex, replacement) in [
+        ("<0x20>", " "),   // space
+        ("<0x21>", "!"),   // exclamation
+        ("<0x22>", "\""),  // quote
+        ("<0x23>", "#"),   // hash
+        ("<0x24>", "$"),   // dollar
+        ("<0x25>", "%"),   // percent
+        ("<0x26>", "&"),   // ampersand
+        ("<0x27>", "'"),   // single quote
+        ("<0x28>", "("),   // left paren
+        ("<0x29>", ")"),   // right paren
+        ("<0x2A>", "*"),   // asterisk
+        ("<0x2B>", "+"),   // plus
+        ("<0x2C>", ","),   // comma
+        ("<0x2D>", "-"),   // dash
+        ("<0x2E>", "."),   // period
+        ("<0x2F>", "/"),   // slash
+        ("<0x3A>", ":"),   // colon
+        ("<0x3B>", ";"),   // semicolon
+        ("<0x3C>", "<"),   // less than
+        ("<0x3D>", "="),   // equals
+        ("<0x3E>", ">"),   // greater than
+        ("<0x3F>", "?"),   // question mark
+        ("<0x40>", "@"),   // at
+        ("<0x5B>", "["),   // left bracket
+        ("<0x5C>", "\\"),  // backslash
+        ("<0x5D>", "]"),   // right bracket
+        ("<0x5E>", "^"),   // caret
+        ("<0x5F>", "_"),   // underscore
+        ("<0x60>", "`"),   // backtick
+        ("<0x7B>", "{"),   // left brace
+        ("<0x7C>", "|"),   // pipe
+        ("<0x7D>", "}"),   // right brace
+        ("<0x7E>", "~"),   // tilde
+        ("<0x0A>", "\n"),  // newline
+        ("<0x0D>", "\r"),  // carriage return
+        ("<0x09>", "\t"),  // tab
+    ] {
+        clean = clean.replace(byte_hex, replacement);
+    }
+    
+    // Handle remaining <0xXX> patterns for printable ASCII (0x30-0x39, 0x41-0x5A, 0x61-0x7A)
+    // This handles digits, uppercase and lowercase letters
+    for byte_val in b'0'..=b'9' {
+        let pattern = format!("<0x{:02X}>", byte_val);
+        clean = clean.replace(&pattern, &(byte_val as char).to_string());
+    }
+    for byte_val in b'A'..=b'Z' {
+        let pattern = format!("<0x{:02X}>", byte_val);
+        clean = clean.replace(&pattern, &(byte_val as char).to_string());
+    }
+    for byte_val in b'a'..=b'z' {
+        let pattern = format!("<0x{:02X}>", byte_val);
+        clean = clean.replace(&pattern, &(byte_val as char).to_string());
+    }
     
     // Unescape common escape sequences that appear in token vocabularies
     // Some tokenizers have tokens like \" (backslash-quote as literal chars)

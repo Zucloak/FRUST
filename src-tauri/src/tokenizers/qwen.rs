@@ -51,6 +51,12 @@ impl TokenizerBuilder for QwenTokenizerBuilder {
         
         let mut tok = Tokenizer::new(BPE::from(bpe));
         
+        // Add ByteLevel pre_tokenizer to ensure spaces in user prompts are mapped to Ġ
+        // WITHOUT THIS: BPE receives literal spaces, encodes them as raw bytes, and
+        // the model receives an alien prompt formatting, triggering space-dropping hallucinations.
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel as ByteLevelPre;
+        tok.with_pre_tokenizer(Some(ByteLevelPre::default()));
+
         // Add ByteLevel decoder to handle Ġ (U+0120) space prefixes properly
         // This is CRITICAL for GPT-2/Qwen style BPE tokenizers
         // Parameters: add_prefix_space=true, trim_offsets=true, use_regex=true

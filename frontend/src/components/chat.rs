@@ -144,6 +144,9 @@ struct GenerateRequest {
     /// Cached 5W1H reasoning to skip the thinking phase
     #[serde(skip_serializing_if = "Option::is_none")]
     cached_5w1h: Option<String>,
+    /// Whether to use custom sampling params (true) or model defaults (false)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    use_custom_sampling: Option<bool>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -214,9 +217,9 @@ fn start_char_animation(target: RwSignal<String>) {
                 return None;
             }
             
-            // To prevent stalling block-by-block, take more chars per tick.
-            // Higher throughput = smoother ChatGPT-like streaming.
-            let take_n = if b_len > 80 { 8 } else if b_len > 40 { 5 } else { 3 };
+            // ChatGPT-style burst streaming: drain as many chars as possible
+            // per tick to eliminate visible word-boundary pauses.
+            let take_n = if b_len > 200 { 80 } else if b_len > 100 { 50 } else if b_len > 40 { 30 } else { 15 };
             
             let boundary = b.char_indices()
                 .nth(take_n)
@@ -234,7 +237,7 @@ fn start_char_animation(target: RwSignal<String>) {
     let handle = window
         .set_interval_with_callback_and_timeout_and_arguments_0(
             closure.as_ref().unchecked_ref(),
-            10, // ~100fps / high-throughput character drip
+            5, // ~200fps burst streaming — ChatGPT-style instant text appearance
         )
         .expect("setInterval failed");
 
@@ -265,7 +268,8 @@ fn stop_char_animation(target: RwSignal<String>) {
     // Final sanitization pass on the entire accumulated content
     target.update(|s| {
         let clean = sanitize_think_tags(s);
-        *s = clean;
+        // Trim trailing whitespace to avoid extra space at bottom of chat bubble
+        *s = clean.trim_end().to_string();
     });
 }
 
@@ -419,10 +423,12 @@ pub fn ChatView(
     model_loaded:     RwSignal<bool>,
     sparsity:         RwSignal<SparsityConfig>,
     sampling:         RwSignal<SamplingParams>,
+    use_custom_sampling: RwSignal<bool>,
     context_config:   RwSignal<crate::app::ContextConfig>,
     thinking_enabled: RwSignal<bool>,
     model_id:         RwSignal<String>,
     cogs:             RwSignal<Vec<crate::components::settings::CogConfig>>,
+    web_search_config: RwSignal<crate::app::WebSearchConfig>,
 ) -> impl IntoView {
     let input_text   = RwSignal::new(String::new());
     let gen_stats    = RwSignal::new(String::new());
@@ -436,6 +442,11 @@ pub fn ChatView(
     let search_query = RwSignal::new(String::new());
     let search_results = RwSignal::new(Vec::<SearchResultItem>::new());
     let agentic_status = RwSignal::new(Option::<String>::None);
+
+    // ── Thinking Timer ──────────────────────────────────────────────────────
+    let thinking_start_time = RwSignal::new(Option::<f64>::None);
+    let thinking_elapsed = RwSignal::new(0.0_f64);
+    let thinking_timer_handle = RwSignal::new(Option::<i32>::None);
 
     // Initialize storage & load history on first render
     let _ = Effect::new(move |_| {
@@ -514,7 +525,7 @@ pub fn ChatView(
 
                 // Sanitize before pushing to buffer
                 let clean = sanitize_think_tags(&text);
-                if clean.trim().is_empty() {
+                if clean.is_empty() {
                     return; // Drop empty/tag-only tokens
                 }
 
@@ -532,10 +543,31 @@ pub fn ChatView(
                 if !thinking.get_untracked() {
                     thinking.set(true);
                     IS_THINKING.with(|t| t.set(true));
+                    // Start thinking timer
+                    thinking_start_time.set(Some(js_sys::Date::now()));
+                    thinking_elapsed.set(0.0);
+                    // Start a 100ms interval to update elapsed time
+                    if let Some(window) = web_sys::window() {
+                        let start = thinking_start_time;
+                        let elapsed = thinking_elapsed;
+                        let timer_closure = Closure::wrap(Box::new(move || {
+                            if let Some(t0) = start.get_untracked() {
+                                let now = js_sys::Date::now();
+                                elapsed.set((now - t0) / 1000.0);
+                            }
+                        }) as Box<dyn FnMut()>);
+                        let handle = window
+                            .set_interval_with_callback_and_timeout_and_arguments_0(
+                                timer_closure.as_ref().unchecked_ref(),
+                                100,
+                            )
+                            .unwrap_or(-1);
+                        timer_closure.forget();
+                        thinking_timer_handle.set(Some(handle));
+                    }
                 }
-                // Sanitize think-tag garbage from thinking text
                 let clean = sanitize_think_tags(&text);
-                if clean.trim().is_empty() {
+                if clean.is_empty() {
                     return; // Drop empty/tag-only content
                 }
                 if let Some(last) = msgs.with(|m| m.last().cloned()) {
@@ -562,6 +594,14 @@ pub fn ChatView(
             move |tok, cache, ram| {
                 thinking.set(false);
                 IS_THINKING.with(|t| t.set(false));
+                // Stop thinking timer
+                if let Some(handle) = thinking_timer_handle.get_untracked() {
+                    if let Some(window) = web_sys::window() {
+                        window.clear_interval_with_handle(handle);
+                    }
+                    thinking_timer_handle.set(None);
+                }
+                thinking_start_time.set(None);
 
                 // Stop animation and flush remaining chars
                 if let Some(last) = msgs.with_untracked(|m| m.last().cloned()) {
@@ -615,6 +655,14 @@ pub fn ChatView(
             move |msg| {
                 thinking.set(false);
                 IS_THINKING.with(|t| t.set(false));
+                // Stop thinking timer on error
+                if let Some(handle) = thinking_timer_handle.get_untracked() {
+                    if let Some(window) = web_sys::window() {
+                        window.clear_interval_with_handle(handle);
+                    }
+                    thinking_timer_handle.set(None);
+                }
+                thinking_start_time.set(None);
                 a_status.set(None);
                 gen_st.set(format!("Error: {msg}"));
                 gen_is.set(false);
@@ -828,8 +876,9 @@ pub fn ChatView(
                     
                     web_sys::console::log_1(&format!("[Web Search Cog] Performing search for: {}", prompt).into());
                     
-                    // Perform web search with timeout handling, limiting to 7 results for agentic reading
-                    let search_result = tauri_bridge::web_search(&prompt, 7).await;
+                    // Perform web search with timeout handling, using configured max results
+                    let ws_max = web_search_config.get_untracked().max_results;
+                    let search_result = tauri_bridge::web_search(&prompt, ws_max).await;
                     
                     // Check if cancelled after search
                     if !is_gen_sig.get_untracked() {
@@ -880,6 +929,7 @@ pub fn ChatView(
                         thinking_enabled: thinking_enabled.get_untracked(),
                         agentic_search_results: agentic_results,
                         cached_5w1h,
+                        use_custom_sampling: Some(use_custom_sampling.get_untracked()),
                     },
                 };
                 if let Err(e) = tauri_bridge::invoke_unit("generate_stream", &args).await {
@@ -906,57 +956,82 @@ pub fn ChatView(
         <div style="display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;">
 
             // ── Tool Calling UI (Web Search Progress) ───────────────────────────
-            // Only show when we have actual results (not during searching, to avoid flash)
             <Show when=move || !search_results.get().is_empty()>
                 <div style="
-                    padding:12px 16px;
-                    background:rgba(255,107,43,.05);
-                    border-bottom:1px solid rgba(255,107,43,.15);
+                    padding:10px 16px;
+                    background:rgba(255,107,43,.04);
+                    border-bottom:1px solid rgba(255,107,43,.12);
                     animation:slideDown 0.3s ease;
                 ">
-                    <div style="display:flex;flex-direction:column;gap:8px;">
-                        <div style="display:flex;align-items:center;gap:8px;color:var(--text-2);font-size:12px;">
-                            <span style="color:var(--or-3);">"✓"</span>
-                            <span style="font-weight:500;">"Found "{move || search_results.get().len()}" results"</span>
-                            <span style="font-size:10px;color:var(--text-4);">"· Reading sources..."</span>
+                    // Header row: icon + status + source count + close button
+                    // Header row: icon + status + source count + close button
+                    <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+                        {move || if is_generating.get() {
+                            view!{ <svg class="spin-animation" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--or-3)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> }.into_any()
+                        } else {
+                            view!{ <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg> }.into_any()
+                        }}
+                        <div style="display:flex;flex:1;align-items:center;justify-content:space-between;">
+                            <span style="font-weight:600;font-size:13px;color:var(--text-1);">
+                                {move || if is_generating.get() {
+                                    format!("Searching {} sources", search_results.get().len())
+                                } else {
+                                    format!("Searched {} sources", search_results.get().len())
+                                }}
+                            </span>
+                            // Close button to dismiss search results
+                            <button
+                                title="Dismiss search results"
+                                style="background:transparent;border:none;color:var(--text-3);cursor:pointer;padding:4px 6px;display:flex;align-items:center;justify-content:center;border-radius:4px;transition:all .2s;font-size:16px;line-height:1;"
+                                on:click=move |_| {
+                                    search_results.set(Vec::new());
+                                    search_query.set(String::new());
+                                }
+                            >
+                                "×"
+                            </button>
                         </div>
-                        // Show links being browsed one by one with staggered animation
-                        <div style="display:flex;flex-direction:column;gap:4px;padding-left:20px;">
-                            {move || {
-                                let results = search_results.get();
-                                results.iter().enumerate().take(5).map(|(i, r)| {
-                                    let url = r.url.clone();
-                                    let title = if r.title.len() > 40 { format!("{}...", &r.title[..37]) } else { r.title.clone() };
-                                    // Stagger the animation delays for each link
-                                    let delay = 0.1 + (i as f32 * 0.15);
-                                    view! {
-                                        <div style=format!(
-                                            "display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-3);animation:fadeInSlide 0.4s ease {}s both;",
+                    </div>
+                    // Compact source pills row
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                        {move || {
+                            let results = search_results.get();
+                            results.iter().enumerate().map(|(i, r)| {
+                                let url = r.url.clone();
+                                let domain = {
+                                    let u = r.url.clone();
+                                    u.split("//").nth(1).unwrap_or(&u)
+                                     .split('/').next().unwrap_or(&u)
+                                     .replace("www.", "")
+                                     .to_string()
+                                };
+                                let title_short = if r.title.len() > 30 { format!("{}…", &r.title[..28]) } else { r.title.clone() };
+                                let delay = 0.08 + (i as f32 * 0.1);
+                                view! {
+                                    <a
+                                        href=url
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        title=title_short.clone()
+                                        style=format!(
+                                            "display:inline-flex;align-items:center;gap:5px;
+                                            padding:4px 10px;border-radius:20px;
+                                            background:rgba(255,255,255,.04);
+                                            border:1px solid rgba(255,255,255,.08);
+                                            font-size:11px;color:var(--text-2);
+                                            text-decoration:none;
+                                            transition:all .2s ease;
+                                            animation:fadeInSlide 0.35s ease {}s both;
+                                            cursor:pointer;",
                                             delay
-                                        )>
-                                            <span style="color:var(--or-4);">"📖"</span>
-                                            <a
-                                                href=url.clone()
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                style="
-                                                    color:var(--text-3);
-                                                    text-decoration:none;
-                                                    transition:color .2s;
-                                                    max-width:400px;
-                                                    overflow:hidden;
-                                                    text-overflow:ellipsis;
-                                                    white-space:nowrap;
-                                                "
-                                            >
-                                                {title}
-                                            </a>
-                                            <span style="font-size:9px;color:var(--text-5);">"✓"</span>
-                                        </div>
-                                    }
-                                }).collect::<Vec<_>>()
-                            }}
-                        </div>
+                                        )
+                                    >
+                                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="var(--or-4)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                                        <span style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{domain}</span>
+                                    </a>
+                                }
+                            }).collect::<Vec<_>>()
+                        }}
                     </div>
                 </div>
             </Show>
@@ -1146,12 +1221,36 @@ pub fn ChatView(
                                         }
                                         style="margin-bottom:4px;font-size:13px;"
                                     >
-                                        <summary style="cursor:pointer;color:var(--text-3);font-weight:500;user-select:none;display:flex;align-items:center;gap:6px;outline:none;margin-bottom:8px;">
-                                            <span>"Thinking Process ›"</span>
+                                        <summary style="cursor:pointer;color:var(--text-2);font-weight:600;font-size:12px;user-select:none;display:flex;align-items:center;gap:8px;outline:none;margin-bottom:8px;padding:4px 0;">
+                                            <svg class="accordion-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                                            <span style="letter-spacing:0.5px;">"THINKING PROCESS"</span>
+                                            // Live thinking timer
+                                            {move || {
+                                                let elapsed = thinking_elapsed.get();
+                                                if is_generating.get() && is_thinking.get() {
+                                                    view! {
+                                                        <>
+                                                            <span style="font-size:11px;color:var(--text-3);font-family:'JetBrains Mono',monospace;">
+                                                                {format!("· {:.1}s", elapsed)}
+                                                            </span>
+                                                            <svg class="spin-animation" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--text-4)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/></svg>
+                                                        </>
+                                                    }.into_any()
+                                                } else if elapsed > 0.0 {
+                                                    // Show final elapsed time after thinking completes
+                                                    view! {
+                                                        <span style="font-size:11px;color:var(--text-3);font-family:'JetBrains Mono',monospace;">
+                                                            {format!("· {:.1}s", elapsed)}
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! { <span></span> }.into_any()
+                                                }
+                                            }}
                                         </summary>
                                         <div 
-                                            class=move || if is_generating.get() && is_thinking.get() { "shiny-text" } else { "" }
-                                            style="padding-left:14px;border-left:2px solid rgba(255,255,255,0.1);white-space:pre-wrap;line-height:1.6;font-family:'Inter',sans-serif;color:var(--text-4);"
+                                            class=move || if is_generating.get() && is_thinking.get() { "thinking-shimmer" } else { "" }
+                                            style="padding:12px 14px;border-left:2px solid rgba(255,255,255,0.06);border-radius:var(--radius-sm);background:var(--bg-card);border-top:1px solid rgba(255,255,255,0.03);border-right:1px solid rgba(255,255,255,0.03);border-bottom:1px solid rgba(255,255,255,0.03);white-space:pre-wrap;line-height:1.6;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--text-3);margin-top:4px;"
                                         >
                                             {let current_id = msg_id_for_think_cursor.clone();
                                              move || {
@@ -1201,17 +1300,33 @@ pub fn ChatView(
                                                 "background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 16px;font-size:14px;line-height:1.65;word-break:break-word;color:var(--text-1);font-family:'JetBrains Mono',monospace;font-size:13px;"
                                             }>
                                                 {move || {
-                                                    let sanitized = sanitize_think_tags(&msg.content.get());
-                                                    let html = markdown_to_html(&sanitized);
-                                                    view! { <div class="markdown-content" inner_html=html></div> }.into_any()
+                                                    let text = msg.content.get();
+                                                    if is_user {
+                                                        view! { <span>{text}</span> }.into_any()
+                                                    } else {
+                                                        let sanitized = sanitize_think_tags(&text);
+                                                        
+                                                        // Inject a unique text placeholder before markdown parsing so that
+                                                        // the cursor stays semantically inline (inside lists, code blocks, etc.)
+                                                        let html = if is_last && is_generating.get() && !is_thinking.get() {
+                                                            let mk_with_cursor = format!("{}FRUSTCURSORPLACEHOLDER", sanitized);
+                                                            let parsed = markdown_to_html(&mk_with_cursor);
+                                                            parsed.replace("FRUSTCURSORPLACEHOLDER", "<span class=\"typing-cursor\"></span>")
+                                                        } else {
+                                                            markdown_to_html(&sanitized)
+                                                        };
+                                                        
+                                                        view! { <div class="markdown-content" inner_html=html></div> }.into_any()
+                                                    }
                                                 }}
-                                                
-                                                // Blinking cursor while generating
-                                                {if !is_user && is_last && is_generating.get() && !is_thinking.get() {
-                                                    view! { <span class="typing-cursor">""</span> }.into_any()
-                                                } else {
-                                                    view! { <span></span> }.into_any()
-                                                }}
+                                            </div>
+                                        }.into_any()
+                                    } else if is_last && is_generating.get() && !is_thinking.get() && !has_content && !has_thinking {
+                                        view! {
+                                            <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 18px;display:inline-flex;gap:5px;align-items:center;">
+                                                <span class="typing-dot" style="background:var(--or-2);animation-delay:0s;"></span>
+                                                <span class="typing-dot" style="background:var(--or-3);animation-delay:.24s;"></span>
+                                                <span class="typing-dot" style="background:var(--or-4);animation-delay:.48s;"></span>
                                             </div>
                                         }.into_any()
                                     } else {
@@ -1223,19 +1338,7 @@ pub fn ChatView(
                     }
                 />
 
-                // Initial loading dots (before first thought or token)
-                <Show when=move || is_generating.get() && !is_thinking.get() && {
-                    messages.with(|m| m.last().map(|l| l.role == Role::Assistant && l.content.get().is_empty() && l.thinking_content.get().is_empty()).unwrap_or(false))
-                }>
-                    <div style="align-self:flex-start;" class="fade-in">
-                        <div style="font-size:10px;font-weight:600;letter-spacing:.5px;margin-bottom:5px;color:var(--text-3);">"FRUST"</div>
-                        <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 18px;display:flex;gap:5px;align-items:center;">
-                            <span class="typing-dot" style="background:var(--or-2);animation-delay:0s;"></span>
-                            <span class="typing-dot" style="background:var(--or-3);animation-delay:.24s;"></span>
-                            <span class="typing-dot" style="background:var(--or-4);animation-delay:.48s;"></span>
-                        </div>
-                    </div>
-                </Show>
+
             </div>
 
             // ── Stats strip ───────────────────────────────────────────────────
