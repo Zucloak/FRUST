@@ -10,11 +10,16 @@
 //! - **Scout** — Qwen2.5-0.5B bridge for ambiguous prompts
 //! - **Swap** — mmap-based model hot-swapping with zero-copy semantics
 //! - **GpuFence** — Unified memory fencing across CUDA/Metal/wgpu
+//! - **Omnitrix** — Form switching handshake protocol for autopilot
 
 pub mod reflex;
 pub mod scout;
 pub mod swap;
 pub mod gpu_fence;
+pub mod omnitrix;
+
+// Re-export key types from omnitrix
+pub use omnitrix::{Form, Omnitrix, OmnitrixConfig, HandshakeResult, FormStats, FormTransitionEvent};
 
 use serde::{Deserialize, Serialize};
 

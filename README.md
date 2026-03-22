@@ -28,6 +28,10 @@ FRUST is a desktop application for running Large Language Models (LLMs) locally 
 - 🤖 **Multi-Model Support** - Qwen 2.5, Qwen 3, Gemma 3, and SmolLM
 - 🖥️ **Cross-Platform** - Windows, macOS, and Linux support
 - 📦 **Self-Contained** - No external dependencies required for end users
+- ⚡ **CCC Integration** - JIT compilation with SSA-based optimizing compiler
+- 📚 **Mastery System** - Passive learning with RAG pipeline
+- 🔄 **Daemon Mode** - Background service with self-optimization
+- 🎯 **Omnitrix** - Automatic form switching based on intent
 
 ---
 
@@ -55,6 +59,43 @@ FRUST leverages WebGPU for cross-platform GPU compute:
 - **Model Weights**: Stored in CPU RAM (~1GB for 1.5B model with Q4_K_M)
 - **KV Cache**: GPU VRAM with sparsification support (~336MB for 1.5B model)
 - **Compute Buffers**: ~385MB VRAM for intermediate activations
+
+### CCC Integration (JIT Compilation)
+
+FRUST includes a complete SSA-based optimizing compiler for JIT execution of LLM-generated C code:
+
+- **SSA Intermediate Representation** - Arena-allocated IR with phi nodes
+- **Optimization Passes** - DCE, constant propagation, CSE, constant folding
+- **Register Allocation** - Linear scan with spill handling
+- **Native Codegen** - x86_64 machine code emission
+- **In-Memory Execution** - No external processes, no temp files
+
+### Mastery System (Passive Learning)
+
+Continuous knowledge acquisition with RAG pipeline:
+
+- **Topic Registry** - Built-in topics (Rust, Python, CUDA, ML, Web Dev)
+- **RAG Pipeline** - Knowledge chunking and embedding storage
+- **Progress Tracking** - Semantic density measurement
+- **Research Crawler** - Automated knowledge acquisition
+
+### Daemon Mode
+
+Background service with system-level control:
+
+- **System Telemetry** - CPU, RAM, GPU temp, VRAM monitoring
+- **Process Monitoring** - Game detection, resource classification
+- **Memory Swap** - Model tiering (VRAM → RAM → Disk)
+- **Self-Optimization** - Automatic resource management
+
+### Omnitrix (Form Switching)
+
+Automatic form switching based on user intent:
+
+- **Chat Form** - General conversation and Q&A
+- **Coder Form** - Code generation and debugging
+- **Tool Form** - Web search and file operations
+- **Crawler Form** - Research and knowledge acquisition
 
 ---
 

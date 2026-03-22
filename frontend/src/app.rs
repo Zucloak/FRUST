@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::components::{
     chat::{ChatMessage, ChatView},
+    global_settings_modal::{GlobalSettingsModal, RemoteAccessContext},
     settings::{CogConfig, CogType, SettingsPanel},
     stats_bar::StatsBar,
 };
@@ -120,9 +121,23 @@ pub fn App() -> impl IntoView {
     
     // Web search configuration
     let web_search_config = RwSignal::new(WebSearchConfig::default());
+    
+    // Remote Access Context - shared globally via provide_context
+    let remote_access_context = RemoteAccessContext::new();
+    
+    // Fetch initial state on mount
+    Effect::new(move |_| {
+        remote_access_context.fetch_state();
+    });
+    
+    // Provide context for child components
+    provide_context(remote_access_context);
 
     view! {
         <div style="position:relative;z-index:1;display:flex;flex-direction:column;height:100vh;overflow:hidden;background:#0c0e15;">
+
+            // ── Global Settings Modal ─────────────────────────────────────────
+            <GlobalSettingsModal context=remote_access_context />
 
             // ── Header ────────────────────────────────────────────────────────
             <header style="flex-shrink:0;height:52px;display:flex;align-items:center;justify-content:space-between;padding:0 20px;background:rgba(12,14,21,0.9);border-bottom:1px solid rgba(255,255,255,0.07);backdrop-filter:blur(20px);">
@@ -137,6 +152,16 @@ pub fn App() -> impl IntoView {
                     } else {
                         view! { <><div class="dot-idle"></div><span style="font-size:12px;color:#8b96b0;">{move || model_status.get()}</span></> }.into_any()
                     }}
+                    // Settings Gear Icon
+                    <button
+                        style="display:flex;align-items:center;justify-content:center;width:32px;height:32px;background:transparent;border:1px solid var(--border);border-radius:6px;cursor:pointer;color:var(--text-2);transition:all 0.2s;margin-left:8px;"
+                        on:click=move |_| remote_access_context.show_settings_modal.set(true)
+                    >
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="3"/>
+                            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                        </svg>
+                    </button>
                 </div>
             </header>
 

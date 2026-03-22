@@ -110,3 +110,243 @@ pub async fn get_cache_directory() -> Result<String, String> {
 pub async fn get_cache_size() -> Result<u64, String> {
     invoke::<serde_json::Value, u64>("get_cache_size", &serde_json::json!({})).await
 }
+
+// ─── Autopilot Remote Access ─────────────────────────────────────────────────────
+
+/// Autopilot configuration
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutopilotConfig {
+    pub tunnel_token: String,
+    pub api_key: String,
+    pub port: u16,
+    pub enabled: bool,
+}
+
+/// Autopilot status
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutopilotStatus {
+    pub tunnel_running: bool,
+    pub server_running: bool,
+    pub tunnel_url: Option<String>,
+    pub error: Option<String>,
+    pub port: u16,
+}
+
+/// Get the current Autopilot status
+pub async fn autopilot_status() -> Result<AutopilotStatus, String> {
+    invoke::<serde_json::Value, AutopilotStatus>("autopilot_status", &serde_json::json!({})).await
+}
+
+/// Check if cloudflared is available
+pub async fn autopilot_check_cloudflared() -> Result<bool, String> {
+    invoke::<serde_json::Value, bool>("autopilot_check_cloudflared", &serde_json::json!({})).await
+}
+
+/// Get the current Autopilot configuration
+pub async fn autopilot_get_config() -> Result<AutopilotConfig, String> {
+    invoke::<serde_json::Value, AutopilotConfig>("autopilot_get_config", &serde_json::json!({})).await
+}
+
+/// Update the Autopilot configuration
+pub async fn autopilot_set_config(config: &AutopilotConfig) -> Result<(), String> {
+    invoke::<AutopilotConfig, ()>("autopilot_set_config", config).await
+}
+
+/// Set the Cloudflare Pages URL for QR code generation
+pub async fn autopilot_set_pages_url(url: &str) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        url: String,
+    }
+    invoke::<Args, ()>("autopilot_set_pages_url", &Args { url: url.to_string() }).await
+}
+
+/// Enable Autopilot (start tunnel and server)
+pub async fn autopilot_enable() -> Result<(), String> {
+    invoke::<serde_json::Value, ()>("autopilot_enable", &serde_json::json!({})).await
+}
+
+/// Disable Autopilot (stop tunnel and server)
+pub async fn autopilot_disable() -> Result<(), String> {
+    invoke::<serde_json::Value, ()>("autopilot_disable", &serde_json::json!({})).await
+}
+
+/// Get the QR code login URL
+pub async fn autopilot_get_qr_url() -> Result<Option<String>, String> {
+    invoke::<serde_json::Value, Option<String>>("autopilot_get_qr_url", &serde_json::json!({})).await
+}
+
+/// Get the QR code as SVG string
+pub async fn autopilot_get_qr_image() -> Result<Option<String>, String> {
+    invoke::<serde_json::Value, Option<String>>("autopilot_get_qr_image", &serde_json::json!({})).await
+}
+
+// ─── CLI Manager ─────────────────────────────────────────────────────────────────
+
+/// CLI tool category
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub enum CliCategory {
+    /// AI Coding Assistants (Claude Code, Aider, etc.)
+    CodingAssistant,
+    /// Multi-model/Local LLM support
+    LocalLLM,
+    /// Code completion/IDE integration
+    IDEIntegration,
+    /// General purpose AI CLI
+    General,
+}
+
+/// CLI tool definition
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CliTool {
+    /// Unique identifier for the CLI tool
+    pub id: String,
+    /// Display name
+    pub name: String,
+    /// Description of the tool
+    pub description: String,
+    /// Installation command
+    pub install_command: String,
+    /// Command to run the CLI
+    pub run_command: String,
+    /// Default arguments
+    pub default_args: Vec<String>,
+    /// Whether the tool requires an API key
+    pub requires_api_key: bool,
+    /// Environment variable name for API key
+    pub api_key_env_var: Option<String>,
+    /// Category of the CLI tool
+    pub category: CliCategory,
+    /// Documentation URL
+    pub docs_url: Option<String>,
+    /// Whether the tool is installed
+    pub installed: bool,
+}
+
+/// CLI process status
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CliProcessStatus {
+    /// CLI tool ID
+    pub cli_id: String,
+    /// Whether the process is running
+    pub running: bool,
+    /// Process ID if running
+    pub pid: Option<u32>,
+    /// Port the CLI is listening on
+    pub port: Option<u16>,
+    /// Error message if failed
+    pub error: Option<String>,
+}
+
+/// Get all available CLI tools
+pub async fn cli_get_tools() -> Result<Vec<CliTool>, String> {
+    invoke::<serde_json::Value, Vec<CliTool>>("cli_get_tools", &serde_json::json!({})).await
+}
+
+/// Get a specific CLI tool
+pub async fn cli_get_tool(id: &str) -> Result<Option<CliTool>, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, Option<CliTool>>("cli_get_tool", &Args { id: id.to_string() }).await
+}
+
+/// Check if a CLI tool is installed
+pub async fn cli_check_installed(id: &str) -> Result<bool, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, bool>("cli_check_installed", &Args { id: id.to_string() }).await
+}
+
+/// Install a CLI tool
+pub async fn cli_install(id: &str) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, String>("cli_install", &Args { id: id.to_string() }).await
+}
+
+/// Start a CLI tool
+pub async fn cli_start(id: &str, port: Option<u16>) -> Result<CliProcessStatus, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+        port: Option<u16>,
+    }
+    invoke::<Args, CliProcessStatus>("cli_start", &Args { id: id.to_string(), port }).await
+}
+
+/// Stop a CLI tool
+pub async fn cli_stop(id: &str) -> Result<CliProcessStatus, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, CliProcessStatus>("cli_stop", &Args { id: id.to_string() }).await
+}
+
+/// Get status of a CLI tool
+pub async fn cli_get_status(id: &str) -> Result<CliProcessStatus, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, CliProcessStatus>("cli_get_status", &Args { id: id.to_string() }).await
+}
+
+/// Get status of all CLI tools
+pub async fn cli_get_all_status() -> Result<Vec<CliProcessStatus>, String> {
+    invoke::<serde_json::Value, Vec<CliProcessStatus>>("cli_get_all_status", &serde_json::json!({})).await
+}
+
+/// Check if all CLI tools are installed
+pub async fn cli_check_all_installed() -> Result<Vec<(String, bool)>, String> {
+    invoke::<serde_json::Value, Vec<(String, bool)>>("cli_check_all_installed", &serde_json::json!({})).await
+}
+
+/// Set API key for a CLI tool
+pub async fn cli_set_api_key(id: &str, key: &str) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+        key: String,
+    }
+    invoke::<Args, ()>("cli_set_api_key", &Args { id: id.to_string(), key: key.to_string() }).await
+}
+
+/// Get masked API key for a CLI tool
+pub async fn cli_get_api_key_masked(id: &str) -> Result<Option<String>, String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, Option<String>>("cli_get_api_key_masked", &Args { id: id.to_string() }).await
+}
+
+/// Add a custom CLI tool
+pub async fn cli_add_custom_tool(tool: &CliTool) -> Result<(), String> {
+    invoke::<CliTool, ()>("cli_add_custom_tool", tool).await
+}
+
+/// Remove a custom CLI tool
+pub async fn cli_remove_custom_tool(id: &str) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        id: String,
+    }
+    invoke::<Args, ()>("cli_remove_custom_tool", &Args { id: id.to_string() }).await
+}

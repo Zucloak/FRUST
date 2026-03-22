@@ -15,6 +15,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attention;
+mod autopilot;
+mod cli_manager;
+mod os_agent;
+mod daemon;
 mod cuda_cleanup;
 mod dms_cache;
 mod dms_model;
@@ -370,6 +374,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(ModelState::new()))
+        .manage(Arc::new(autopilot::AutopilotState::new()))
+        .manage(Arc::new(cli_manager::CliManagerState::new()))
         .invoke_handler(tauri::generate_handler![
             load_model,
             unload_model,
@@ -384,6 +390,30 @@ fn main() {
             change_cache_directory,
             web_search,
             router_classify,
+            // Autopilot commands
+            autopilot::commands::autopilot_status,
+            autopilot::commands::autopilot_check_cloudflared,
+            autopilot::commands::autopilot_get_config,
+            autopilot::commands::autopilot_set_config,
+            autopilot::commands::autopilot_set_pages_url,
+            autopilot::commands::autopilot_enable,
+            autopilot::commands::autopilot_disable,
+            autopilot::commands::autopilot_get_qr_url,
+            autopilot::commands::autopilot_get_qr_image,
+            // CLI Manager commands
+            cli_manager::cli_get_tools,
+            cli_manager::cli_get_tool,
+            cli_manager::cli_check_installed,
+            cli_manager::cli_install,
+            cli_manager::cli_start,
+            cli_manager::cli_stop,
+            cli_manager::cli_get_status,
+            cli_manager::cli_get_all_status,
+            cli_manager::cli_check_all_installed,
+            cli_manager::cli_set_api_key,
+            cli_manager::cli_get_api_key_masked,
+            cli_manager::cli_add_custom_tool,
+            cli_manager::cli_remove_custom_tool,
         ])
         .run(tauri::generate_context!())
         .expect("FRUST failed to start");

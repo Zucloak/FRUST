@@ -1,5 +1,5 @@
 [workspace]
-members  = ["src-tauri", "frontend"]
+members  = ["src-tauri", "frontend", "autopilot-client"]
 resolver = "2"
 
 # ─── Workspace-level dependency versions (DRY) ───────────────────────────────

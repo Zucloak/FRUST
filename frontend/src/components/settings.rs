@@ -31,6 +31,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::app::{SamplingParams, SparsityConfig};
+use crate::components::global_settings_modal::RemoteAccessContext;
 use crate::tauri_bridge;
 
 // ─── Model Capabilities ─────────────────────────────────────────────────────
@@ -535,6 +536,10 @@ pub fn SettingsPanel(
     // Web search cog settings visibility
     let show_ws_settings = RwSignal::new(false);
     
+    // ─── Remote Access State (from global context) ─────────────────────────────────────────
+    let remote_ctx = use_context::<RemoteAccessContext>()
+        .expect("RemoteAccessContext should be provided by App");
+    
     // Crew custom roles
     let custom_roles = RwSignal::new(Vec::<(String, String, String)>::new()); // (name, description, model_id)
     let show_add_role = RwSignal::new(false);
@@ -610,7 +615,101 @@ pub fn SettingsPanel(
     view! {
         <div style="display:flex;flex-direction:column;height:100%;padding:20px 16px;gap:24px;">
 
-            // ── Autopilot Button ───────────────────────────────────────────────
+            // ── Remote Access Section (at top) ───────────────────────────────────────────────
+            <div style="display:flex;flex-direction:column;gap:12px;">
+                // Status row with toggle
+                <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:rgba(255,255,255,0.02);border-radius:8px;">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        // Status indicator
+                        <div style=move || format!(
+                            "width:8px;height:8px;border-radius:50%;background:{};box-shadow:{};",
+                            if remote_ctx.enabled.get() { "#22c55e" } else { "var(--text-3)" },
+                            if remote_ctx.enabled.get() { "0 0 8px rgba(34,197,94,0.5)" } else { "none" }
+                        )></div>
+                        <div style="display:flex;flex-direction:column;gap:2px;">
+                            <span style="font-size:12px;font-weight:500;color:var(--text-1);">"Remote Access"</span>
+                            {move || {
+                                let status = remote_ctx.status.get();
+                                if let Some(ref s) = status {
+                                    if let Some(ref url) = s.tunnel_url {
+                                        return view! {
+                                            <span style="font-size:10px;color:var(--text-3);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                                {url.clone()}
+                                            </span>
+                                        }.into_any();
+                                    }
+                                }
+                                if remote_ctx.enabled.get() {
+                                    view! { <span style="font-size:10px;color:var(--text-3);">"Connected"</span> }.into_any()
+                                } else {
+                                    view! { <span style="font-size:10px;color:var(--text-3);">"Configure via Settings"</span> }.into_any()
+                                }
+                            }}
+                        </div>
+                    </div>
+                    // Toggle switch
+                    <label style="display:flex;align-items:center;cursor:pointer;position:relative;">
+                        <input
+                            type="checkbox"
+                            style="opacity:0;position:absolute;width:0;height:0;"
+                            prop:checked=move || remote_ctx.enabled.get()
+                            prop:disabled=move || remote_ctx.loading.get()
+                            on:change=move |_| {
+                                if !remote_ctx.enabled.get() && !remote_ctx.is_config_valid() {
+                                    remote_ctx.show_settings_modal.set(true);
+                                } else if remote_ctx.enabled.get() {
+                                    remote_ctx.disable();
+                                } else {
+                                    remote_ctx.enable();
+                                }
+                            }
+                        />
+                        <div style=move || format!(
+                            "width:40px;height:22px;background:{};border-radius:11px;position:relative;transition:all 0.2s;border:1px solid {};",
+                            if remote_ctx.enabled.get() { "var(--or-3)" } else { "rgba(255,255,255,0.08)" },
+                            if remote_ctx.enabled.get() { "rgba(255,140,0,0.3)" } else { "rgba(255,255,255,0.1)" }
+                        )>
+                            <div style=move || format!(
+                                "width:16px;height:16px;background:{};border-radius:50%;position:absolute;top:2px;left:{};transition:all 0.2s;box-shadow:0 1px 3px rgba(0,0,0,0.3);",
+                                if remote_ctx.enabled.get() { "white" } else { "var(--text-2)" },
+                                if remote_ctx.enabled.get() { "21px" } else { "3px" }
+                            )></div>
+                        </div>
+                    </label>
+                </div>
+                
+                // Error display
+                <Show when=move || remote_ctx.error.get().is_some()>
+                    <div style="font-size:10px;color:#ef4444;padding:8px 12px 0;">
+                        {move || remote_ctx.error.get().unwrap_or_default()}
+                    </div>
+                </Show>
+                
+                // QR Code display (show when enabled)
+                <Show when=move || remote_ctx.enabled.get()>
+                    <div style="display:flex;flex-direction:column;align-items:center;gap:8px;margin-top:4px;padding:12px;background:rgba(255,255,255,0.02);border-radius:8px;">
+                        <span style="font-size:11px;color:var(--text-2);">"Scan to connect mobile app"</span>
+                        {move || {
+                            if let Some(ref qr_svg) = remote_ctx.qr_image.get() {
+                                view! {
+                                    <div
+                                        style="width:120px;height:120px;background:white;border-radius:8px;display:flex;align-items:center;justify-content:center;padding:8px;"
+                                        inner_html=qr_svg.clone()
+                                    ></div>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <div style="width:120px;height:120px;background:rgba(255,255,255,0.05);border-radius:8px;display:flex;align-items:center;justify-content:center;">
+                                        <span style="font-size:10px;color:var(--text-3);">"Loading..."</span>
+                                    </div>
+                                }.into_any()
+                            }
+                        }}
+                    </div>
+                </Show>
+            </div>
+
+            // ── Autopilot Mode (Automatic Model Switching) ───────────────────────────────
             <div style="display:flex;flex-direction:column;gap:8px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;">
                     <div style="display:flex;align-items:center;gap:8px;">
@@ -1662,14 +1761,6 @@ pub fn SettingsPanel(
                 </div>
             </details>
 
-            // ── Footer ────────────────────────────────────────────────────────
-            <div style="margin-top:auto;padding-top:16px;border-top:1px solid var(--border);">
-                <div style="font-size:10.5px;color:var(--text-4);text-align:center;line-height:1.8;">
-                    "Pure Rust · Candle · Tauri 2.0"
-                    <br/>
-                    "No Python · No Electron"
-                </div>
-            </div>
             <Show when=move || show_all_models.get()>
                 <div style="position:fixed; inset:0; background:rgba(0,0,0,0.8); backdrop-filter:blur(8px); z-index:999; display:flex; align-items:center; justify-content:center; padding:40px;">
                     <div style="background:#0c0e15; border:1px solid var(--border); border-radius:var(--radius-lg); width:100%; max-width:900px; max-height:90vh; display:flex; flex-direction:column; box-shadow:0 20px 60px rgba(0,0,0,0.8);">
@@ -1986,6 +2077,16 @@ pub fn SettingsPanel(
                     </div>
                 </div>
             </Show>
+
+            // ── Footer ───────────────────────────────────────────────────────────────
+            <div style="margin-top:auto;padding-top:16px;text-align:center;">
+                <div style="font-size:10px;color:var(--text-3);line-height:1.6;">
+                    "Pure Rust - Candle - Tauri 2.0"
+                </div>
+                <div style="font-size:9px;color:var(--text-4);margin-top:2px;">
+                    "No Python - No Electron"
+                </div>
+            </div>
         </div>
     }
 }

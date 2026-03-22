@@ -77,5 +77,31 @@ scraper = "0.25.0"
 ahash = "0.8"
 tauri-plugin-dialog = "2.6.0"
 
+# Autopilot Remote Access dependencies
+axum = "0.7"
+axum-extra = { version = "0.9", features = ["typed-header"] }
+tower-http = { version = "0.5", features = ["cors"] }
+urlencoding = "2.1"
+qrcode = "0.14"
+
+# OS Agent - OS-level agent dependencies
+xcap = "0.0.10"  # Screen capture
+enigo = "0.3"    # Mouse/keyboard simulation
+base64 = "0.22"  # Base64 encoding for screen captures
+chrono = "0.4"   # Timestamps for file info
+image = "0.25"   # Image processing for screen capture
+uuid = { version = "1.0", features = ["v4"] }  # Unique IDs for knowledge chunks
+
+# CCC JIT Compiler - Platform-specific memory management
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_System_Memory", "Win32_Foundation"] }
+winreg = "0.52"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"   # Temporary directories for testing
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
