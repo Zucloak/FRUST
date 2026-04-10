@@ -593,9 +593,315 @@
     details[open] > summary .accordion-arrow {
       transform: rotate(0deg);
     }
+
+    /* ── Agentic Mode Premium Animation ───────────────────────────────── */
+    @keyframes agentic-orbit {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+    
+    @keyframes agentic-orbit-reverse {
+      0% { transform: rotate(360deg); }
+      100% { transform: rotate(0deg); }
+    }
+    
+    @keyframes agentic-pulse-glow {
+      0%, 100% {
+        opacity: 0.4;
+        transform: scale(0.95);
+        filter: blur(0px);
+      }
+      50% {
+        opacity: 1;
+        transform: scale(1.05);
+        filter: blur(2px);
+      }
+    }
+    
+    @keyframes agentic-core-pulse {
+      0%, 100% {
+        transform: scale(1);
+        box-shadow: 0 0 20px rgba(255, 107, 43, 0.4), 0 0 40px rgba(255, 69, 0, 0.2);
+      }
+      50% {
+        transform: scale(1.1);
+        box-shadow: 0 0 30px rgba(255, 107, 43, 0.6), 0 0 60px rgba(255, 69, 0, 0.4);
+      }
+    }
+    
+    @keyframes agentic-particle {
+      0% {
+        transform: translateY(0) scale(1);
+        opacity: 0.8;
+      }
+      50% {
+        transform: translateY(-8px) scale(1.2);
+        opacity: 1;
+      }
+      100% {
+        transform: translateY(0) scale(1);
+        opacity: 0.8;
+      }
+    }
+    
+    @keyframes agentic-scan-line {
+      0% {
+        transform: translateY(-100%);
+        opacity: 0;
+      }
+      10% { opacity: 0.6; }
+      90% { opacity: 0.6; }
+      100% {
+        transform: translateY(100%);
+        opacity: 0;
+      }
+    }
+    
+    @keyframes agentic-text-glow {
+      0%, 100% {
+        text-shadow: 0 0 10px rgba(255, 107, 43, 0.5), 0 0 20px rgba(255, 107, 43, 0.3);
+      }
+      50% {
+        text-shadow: 0 0 20px rgba(255, 107, 43, 0.8), 0 0 40px rgba(255, 107, 43, 0.5), 0 0 60px rgba(255, 69, 0, 0.3);
+      }
+    }
+    
+    @keyframes agentic-ring-expand {
+      0% {
+        transform: scale(0.8);
+        opacity: 0;
+      }
+      50% {
+        opacity: 0.6;
+      }
+      100% {
+        transform: scale(1.5);
+        opacity: 0;
+      }
+    }
+
+    .agentic-container {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      padding: 16px 24px;
+      background: linear-gradient(135deg, rgba(255, 69, 0, 0.08), rgba(255, 107, 43, 0.04));
+      border: 1px solid rgba(255, 107, 43, 0.2);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    
+    .agentic-orbital-system {
+      position: relative;
+      width: 48px;
+      height: 48px;
+      flex-shrink: 0;
+    }
+    
+    .agentic-core {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 16px;
+      height: 16px;
+      background: linear-gradient(135deg, var(--or-1), var(--or-3));
+      border-radius: 50%;
+      animation: agentic-core-pulse 1.5s ease-in-out infinite;
+      z-index: 3;
+    }
+    
+    .agentic-ring {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      border: 2px solid transparent;
+      border-top-color: var(--or-2);
+      border-right-color: rgba(255, 107, 43, 0.3);
+    }
+    
+    .agentic-ring-1 {
+      width: 28px;
+      height: 28px;
+      animation: agentic-orbit 2s linear infinite;
+    }
+    
+    .agentic-ring-2 {
+      width: 38px;
+      height: 38px;
+      animation: agentic-orbit-reverse 3s linear infinite;
+      border-top-color: var(--or-3);
+      border-right-color: rgba(255, 140, 0, 0.3);
+    }
+    
+    .agentic-ring-3 {
+      width: 48px;
+      height: 48px;
+      animation: agentic-orbit 4s linear infinite;
+      border-top-color: var(--or-4);
+      border-right-color: rgba(255, 179, 71, 0.3);
+    }
+    
+    .agentic-pulse-ring {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 24px;
+      height: 24px;
+      border: 1px solid var(--or-2);
+      border-radius: 50%;
+      animation: agentic-ring-expand 2s ease-out infinite;
+    }
+    
+    .agentic-pulse-ring:nth-child(2) {
+      animation-delay: 0.5s;
+    }
+    
+    .agentic-pulse-ring:nth-child(3) {
+      animation-delay: 1s;
+    }
+    
+    .agentic-particles {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 60px;
+      height: 60px;
+    }
+    
+    .agentic-particle {
+      position: absolute;
+      width: 4px;
+      height: 4px;
+      background: var(--or-3);
+      border-radius: 50%;
+      animation: agentic-particle 1.5s ease-in-out infinite;
+      box-shadow: 0 0 6px var(--or-2);
+    }
+    
+    .agentic-particle:nth-child(1) { top: 0; left: 50%; animation-delay: 0s; }
+    .agentic-particle:nth-child(2) { top: 25%; left: 93%; animation-delay: 0.2s; }
+    .agentic-particle:nth-child(3) { top: 75%; left: 93%; animation-delay: 0.4s; }
+    .agentic-particle:nth-child(4) { top: 100%; left: 50%; animation-delay: 0.6s; }
+    .agentic-particle:nth-child(5) { top: 75%; left: 7%; animation-delay: 0.8s; }
+    .agentic-particle:nth-child(6) { top: 25%; left: 7%; animation-delay: 1s; }
+    
+    .agentic-scan-line {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--or-2), transparent);
+      animation: agentic-scan-line 3s ease-in-out infinite;
+    }
+    
+    .agentic-text-container {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    
+    .agentic-label {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--or-3);
+      animation: agentic-text-glow 2s ease-in-out infinite;
+    }
+    
+    .agentic-status {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-1);
+      font-family: 'JetBrains Mono', monospace;
+    }
+    
+    .agentic-status-cursor::after {
+      content: '▌';
+      color: var(--or-3);
+      animation: cursor-blink 0.6s step-end infinite;
+      margin-left: 2px;
+    }
+    .configs-toggle-tab {
+      background: rgba(255, 255, 255, 0.03) !important;
+      color: var(--text-3) !important;
+    }
+    
+    .configs-toggle-tab:hover {
+      background: rgba(255, 255, 255, 0.08) !important;
+      color: var(--text-1) !important;
+    }
+    
+    .configs-toggle-tab.active {
+      background: rgba(255, 107, 43, 0.15) !important;
+      border: 1px solid rgba(255, 107, 43, 0.4) !important;
+      border-left: none !important;
+      color: var(--or-3) !important;
+    }
+    
+    @keyframes configs-attention-pulse {
+      0%, 100% { box-shadow: 2px 0 10px rgba(0,0,0,0.2), inset 0 0 0 rgba(255,107,43,0); }
+      50% { box-shadow: 2px 0 15px rgba(255,107,43,0.15), inset 4px 0 10px rgba(255,107,43,0.1); }
+    }
+    
+    .configs-toggle-tab.needs-attention {
+      animation: configs-attention-pulse 3s ease-in-out infinite;
+      color: var(--or-4) !important;
+    }
+    
+    .configs-tooltip {
+      position: absolute;
+      left: 100%;
+      top: 50%;
+      transform: translateY(-50%);
+      margin-left: 12px;
+      padding: 6px 12px;
+      background: rgba(255, 107, 43, 0.1);
+      border: 1px solid rgba(255, 107, 43, 0.25);
+      border-radius: var(--radius-sm);
+      color: var(--or-4);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+    }
+    
+    .configs-tooltip::before {
+      content: '';
+      position: absolute;
+      left: -5px;
+      top: 50%;
+      transform: translateY(-50%);
+      border-width: 5px 5px 5px 0;
+      border-style: solid;
+      border-color: transparent rgba(255, 107, 43, 0.25) transparent transparent;
+    }
+    
+    @keyframes configs-tooltip-float {
+      0%, 100% { transform: translateY(-50%) translateX(0); }
+      50% { transform: translateY(-50%) translateX(4px); }
+    }
+    
+    .configs-tooltip {
+      animation: fadeInSlide 0.5s ease-out forwards, configs-tooltip-float 3s ease-in-out infinite;
+    }
   </style>
 </head>
 
-<body></body>
+<body>
+</body>
 
 </html>

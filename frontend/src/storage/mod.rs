@@ -42,6 +42,9 @@ pub struct StoredConversation {
     pub total_tokens: usize,
     /// Last checkpoint token count
     pub checkpoint_tokens: usize,
+    /// Whether the conversation is pinned in the sidebar
+    #[serde(default)]
+    pub is_pinned: bool,
 }
 
 /// Agentic 5W1H Persona Cache
@@ -223,10 +226,83 @@ pub async fn list_conversations() -> Result<Vec<StoredConversation>, String> {
         })
         .collect();
     
-    // Sort by updated_at descending (most recent first)
-    conversations.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    // Sort by pinned status (pinned first), then by updated_at descending
+    conversations.sort_by(|a, b| {
+        match (a.is_pinned, b.is_pinned) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => b.updated_at.cmp(&a.updated_at),
+        }
+    });
     
     Ok(conversations)
+}
+
+/// Get a specific conversation by ID
+pub async fn get_conversation(conversation_id: &str) -> Result<Option<StoredConversation>, String> {
+    let db = get_db().await?;
+    
+    let transaction = db
+        .transaction(&[CONVERSATIONS_STORE], TransactionMode::ReadOnly)
+        .map_err(|e| format!("Failed to create transaction: {:?}", e))?;
+    
+    let store = transaction
+        .store(CONVERSATIONS_STORE)
+        .map_err(|e| format!("Failed to get store: {:?}", e))?;
+    
+    let key = js_sys::JsString::from(conversation_id).into();
+    let value_opt = store
+        .get(key)
+        .await
+        .map_err(|e| format!("Failed to get conversation: {:?}", e))?;
+    
+    let value = match value_opt {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    
+    let json = js_sys::JSON::stringify(&value)
+        .map_err(|e| format!("Failed to stringify: {:?}", e))?;
+    
+    if let Some(json_str) = json.as_string() {
+        let conv: StoredConversation = serde_json::from_str(&json_str)
+            .map_err(|e| format!("Failed to deserialize: {:?}", e))?;
+        Ok(Some(conv))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Update a conversation's pinned state
+pub async fn set_conversation_pinned(conversation_id: &str, is_pinned: bool) -> Result<(), String> {
+    if let Some(mut conv) = get_conversation(conversation_id).await? {
+        conv.is_pinned = is_pinned;
+        save_conversation(&conv).await?;
+    }
+    Ok(())
+}
+
+/// Increment conversation message count and update updated_at
+pub async fn increment_message_count(conversation_id: &str) -> Result<(), String> {
+    if let Some(mut conv) = get_conversation(conversation_id).await? {
+        conv.message_count += 1;
+        conv.updated_at = js_sys::Date::now() as i64;
+        save_conversation(&conv).await?;
+    }
+    Ok(())
+}
+
+/// Set conversation title
+pub async fn set_conversation_title(conversation_id: &str, title: &str) -> Result<(), String> {
+    if let Some(mut conv) = get_conversation(conversation_id).await? {
+        conv.title = title.to_string();
+        save_conversation(&conv).await?;
+    }
+    Ok(())
 }
 
 /// Delete a conversation and all its messages

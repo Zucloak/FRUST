@@ -1,4 +1,4 @@
-//! # Chat View (Leptos 0.7) — Premium UI with Character-by-Character Animation
+﻿//! # Chat View (Leptos 0.7) — Premium UI with Character-by-Character Animation
 //!
 //! Features:
 //! - Character-by-character typing animation at ~60fps for seamless output
@@ -16,6 +16,7 @@ use js_sys::Function;
 use crate::app::{SamplingParams, SparsityConfig};
 use crate::tauri_bridge;
 use crate::storage;
+use crate::components::med_triage::{parse_diagnosis_from_text, get_random_health_fact, strip_diagnosis_block};
 
 // JavaScript interop for file uploads
 #[wasm_bindgen]
@@ -114,17 +115,35 @@ pub struct ChatMessage {
     pub id: String,
     /// Conversation ID
     pub conversation_id: String,
+    /// Optional diagnosis result for med-triage (contains severity, commonality, recovery)
+    pub diagnosis_data: RwSignal<Option<DiagnosisData>>,
+}
+
+/// Diagnosis data extracted from med-triage responses
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosisData {
+    pub condition: String,
+    pub severity: f64,
+    pub commonality: f64,
+    pub recovery: f64,
+    pub summary: String,
+    pub recommendations: Vec<String>,
+    pub warning_signs: Vec<String>,
+    pub differential_diagnoses: Vec<crate::components::med_triage::DifferentialDiagnosis>,
+    pub home_remedies: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Role { User, Assistant }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GenerateArgs {
     request: GenerateRequest,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GenerateRequest {
     prompt:          String,
     max_new_tokens:  usize,
@@ -147,6 +166,9 @@ struct GenerateRequest {
     /// Whether to use custom sampling params (true) or model defaults (false)
     #[serde(skip_serializing_if = "Option::is_none")]
     use_custom_sampling: Option<bool>,
+    /// When true, enable OS-level tool calling (autopilot/agentic mode)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agentic_mode: Option<bool>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -159,6 +181,10 @@ enum StreamEvent {
     Status { text: String },
     /// New 5W1H context to cache locally in IndexedDB
     AgenticContextUpdate { query: String, context: String },
+    /// Tool call initiated by the LLM
+    ToolCall { tool_name: String, arguments: String },
+    /// Tool call completed
+    ToolResult { tool_name: String, success: bool, result: String },
     Done  {
         tokens_generated: usize,
         cache_size_tokens: usize,
@@ -355,6 +381,16 @@ fn listen_stream(
                     Ok(StreamEvent::Thinking { text }) => on_thinking(text),
                     Ok(StreamEvent::Status { text }) => on_status(text),
                     Ok(StreamEvent::AgenticContextUpdate { query, context }) => on_agentic_ctx(query, context),
+                    Ok(StreamEvent::ToolCall { tool_name, arguments }) => {
+                        on_status(format!("⚡ Executing tool: {} ...", tool_name));
+                    }
+                    Ok(StreamEvent::ToolResult { tool_name, success, result }) => {
+                        if success {
+                            on_status(format!("✅ {} completed", tool_name));
+                        } else {
+                            on_status(format!("❌ {} failed: {}", tool_name, result));
+                        }
+                    }
                     Ok(StreamEvent::Done { tokens_generated, cache_size_tokens, cache_ram_mb, .. }) =>
                         on_done(tokens_generated, cache_size_tokens, cache_ram_mb),
                     Ok(StreamEvent::Error { message }) => on_error(message),
@@ -418,18 +454,54 @@ fn setup_file_callback(input_id: &'static str, attached_files: RwSignal<Vec<Atta
 
 #[component]
 pub fn ChatView(
-    messages:         RwSignal<Vec<ChatMessage>>,
-    is_generating:    RwSignal<bool>,
-    model_loaded:     RwSignal<bool>,
-    sparsity:         RwSignal<SparsityConfig>,
-    sampling:         RwSignal<SamplingParams>,
+    messages:        RwSignal<Vec<ChatMessage>>,
+    is_generating:   RwSignal<bool>,
+    model_loaded:    RwSignal<bool>,
+    sparsity:        RwSignal<SparsityConfig>,
+    sampling:        RwSignal<SamplingParams>,
     use_custom_sampling: RwSignal<bool>,
     context_config:   RwSignal<crate::app::ContextConfig>,
     thinking_enabled: RwSignal<bool>,
     model_id:         RwSignal<String>,
     cogs:             RwSignal<Vec<crate::components::settings::CogConfig>>,
     web_search_config: RwSignal<crate::app::WebSearchConfig>,
+    autopilot_enabled: RwSignal<bool>,
+    active_conversation_id: RwSignal<Option<String>>,
+    refresh_trigger: RwSignal<usize>,
+    #[prop(optional)] show_med_triage: Option<RwSignal<bool>>,
+    #[prop(optional)] med_triage_symptom: Option<RwSignal<String>>,
 ) -> impl IntoView {
+    // These are used in the send_message closure for med-triage detection
+    
+    // Simple topic extractor heuristic
+    fn extract_topic(prompt: &str) -> String {
+        let stop_words = ["hi", "hello", "hey", "can", "you", "please", "help", "me", "with", "a", "an", "the", "i", "need", "want", "to", "how", "do", "what", "is", "explain", "create", "write", "make", "tell", "about"];
+        
+        let words: Vec<&str> = prompt.split_whitespace().collect();
+        let mut topic_words = Vec::new();
+        
+        for w in words {
+            let clean = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            if !clean.is_empty() && !stop_words.contains(&clean.as_str()) {
+                topic_words.push(w);
+                if topic_words.len() >= 4 { break; }
+            }
+        }
+        
+        if topic_words.is_empty() {
+            let first_few: Vec<_> = prompt.split_whitespace().take(3).collect();
+            let mut base = first_few.join(" ");
+            if prompt.len() > base.len() { base.push_str("..."); }
+            base
+        } else {
+            let mut title = topic_words.join(" ");
+            // Capitalize first letter
+            if let Some(c) = title.chars().next() {
+                title = c.to_uppercase().collect::<String>() + &title[c.len_utf8()..];
+            }
+            title
+        }
+    }
     let input_text   = RwSignal::new(String::new());
     let gen_stats    = RwSignal::new(String::new());
     let is_thinking  = RwSignal::new(false);
@@ -442,6 +514,11 @@ pub fn ChatView(
     let search_query = RwSignal::new(String::new());
     let search_results = RwSignal::new(Vec::<SearchResultItem>::new());
     let agentic_status = RwSignal::new(Option::<String>::None);
+
+    // ── Med-Triage Loading State ───────────────────────────────────────────
+    let med_triage_analyzing = RwSignal::new(false);
+    let med_triage_fact = RwSignal::new(String::new());
+    let med_triage_fact_timer = RwSignal::new(Option::<i32>::None);
 
     // ── Thinking Timer ──────────────────────────────────────────────────────
     let thinking_start_time = RwSignal::new(Option::<f64>::None);
@@ -486,6 +563,7 @@ pub fn ChatView(
                                 thinking_content: RwSignal::new(thk),
                                 is_thinking: sm.is_thinking,
                                 token_count: RwSignal::new(sm.token_count),
+                                diagnosis_data: RwSignal::new(None),
                             });
                         }
                         if !loaded.is_empty() {
@@ -506,13 +584,13 @@ pub fn ChatView(
         setup_file_callback("file-input-code", files);
     });
 
-    // Register stream listener once
     let _ = Effect::new(move |_| {
         let gen_is  = is_generating;
         let gen_st  = gen_stats;
         let msgs    = messages;
         let thinking = is_thinking;
         let a_status = agentic_status;
+        let r_trigger = refresh_trigger;
 
         listen_stream(
             // on_token: push text into character animation buffer
@@ -531,10 +609,16 @@ pub fn ChatView(
 
                 if let Some(last) = msgs.with(|m| m.last().cloned()) {
                     if last.role == Role::Assistant && !last.is_thinking {
-                        // Start animation if not running
-                        start_char_animation(last.content);
-                        // Push text into buffer for character-by-character reveal
-                        push_to_char_buffer(&clean);
+                        if med_triage_analyzing.get_untracked() {
+                            // During med-triage analysis, accumulate tokens directly
+                            // into content WITHOUT animation (hidden behind loading UI)
+                            last.content.update(|s| s.push_str(&clean));
+                        } else {
+                            // Start animation if not running
+                            start_char_animation(last.content);
+                            // Push text into buffer for character-by-character reveal
+                            push_to_char_buffer(&clean);
+                        }
                     }
                 }
             },
@@ -603,6 +687,15 @@ pub fn ChatView(
                 }
                 thinking_start_time.set(None);
 
+                // Stop med-triage loading state
+                med_triage_analyzing.set(false);
+                if let Some(handle) = med_triage_fact_timer.get_untracked() {
+                    if let Some(window) = web_sys::window() {
+                        window.clear_interval_with_handle(handle);
+                    }
+                    med_triage_fact_timer.set(None);
+                }
+
                 // Stop animation and flush remaining chars
                 if let Some(last) = msgs.with_untracked(|m| m.last().cloned()) {
                     if last.role == Role::Assistant {
@@ -631,6 +724,13 @@ pub fn ChatView(
                         let c_id = last.conversation_id.clone();
                         let is_thinking = last.is_thinking;
                         
+                        let is_first_exchange = msgs.with_untracked(|m| m.len() == 2);
+                        let first_prompt = if is_first_exchange {
+                            msgs.with_untracked(|m| m.first().map(|msg| msg.content.get_untracked()).unwrap_or_default())
+                        } else {
+                            String::new()
+                        };
+                        
                         spawn_local(async move {
                             let mut full_content = r_text;
                             if !t_text.is_empty() {
@@ -638,13 +738,21 @@ pub fn ChatView(
                             }
                             let _ = storage::save_message(&storage::StoredMessage {
                                 id: msg_id,
-                                conversation_id: c_id,
+                                conversation_id: c_id.clone(),
                                 role: "assistant".to_string(),
                                 content: full_content,
                                 timestamp: js_sys::Date::now() as i64,
                                 token_count: tok,
                                 is_thinking,
                             }).await;
+                            
+                            let _ = storage::increment_message_count(&c_id).await;
+                            
+                            if is_first_exchange && !first_prompt.is_empty() {
+                                let new_title = extract_topic(&first_prompt);
+                                let _ = storage::set_conversation_title(&c_id, &new_title).await;
+                                r_trigger.update(|r| *r += 1);
+                            }
                         });
                     }
                 }
@@ -663,6 +771,14 @@ pub fn ChatView(
                     thinking_timer_handle.set(None);
                 }
                 thinking_start_time.set(None);
+                // Stop med-triage loading state on error
+                med_triage_analyzing.set(false);
+                if let Some(handle) = med_triage_fact_timer.get_untracked() {
+                    if let Some(window) = web_sys::window() {
+                        window.clear_interval_with_handle(handle);
+                    }
+                    med_triage_fact_timer.set(None);
+                }
                 a_status.set(None);
                 gen_st.set(format!("Error: {msg}"));
                 gen_is.set(false);
@@ -676,8 +792,15 @@ pub fn ChatView(
             let prompt = input_text.get_untracked().trim().to_string();
             if prompt.is_empty() || !model_loaded.get_untracked() { return; }
 
-            // Generate conversation ID for this exchange
-            let conversation_id = Uuid::new_v4().to_string();
+            // Resolve conversation ID
+            let is_new_conversation = active_conversation_id.get_untracked().is_none();
+            let conversation_id = active_conversation_id.get_untracked().unwrap_or_else(|| {
+                let new_id = Uuid::new_v4().to_string();
+                active_conversation_id.set(Some(new_id.clone()));
+                new_id
+            });
+            
+            // DB initialization for new conversations has been moved to the spawn_local block below
             
             // Build conversation history from existing messages (excluding thinking messages)
             let history: Vec<(String, String)> = messages.get_untracked()
@@ -691,9 +814,6 @@ pub fn ChatView(
                     (role, m.content.get_untracked())
                 })
                 .collect();
-            
-            // Determine if this is a new conversation (no history)
-            let is_new_conversation = history.is_empty();
             
             // Build enhanced prompt with file content
             let files = attached_files.get_untracked();
@@ -745,22 +865,51 @@ pub fn ChatView(
                 thinking_content: RwSignal::new(String::new()),
                 is_thinking: false,
                 token_count: RwSignal::new(0),
+                diagnosis_data: RwSignal::new(None),
             };
             messages.update(|m| m.push(user_msg.clone()));
 
             // Store user message asynchronously
             let p_clone = prompt.clone();
             let c_id = conversation_id.clone();
+            let r_trigger = refresh_trigger;
+            let title_clone = if is_new_conversation {
+                if prompt.len() > 30 { format!("{}...", &prompt[..30].trim_end()) } else { prompt.clone() }
+            } else {
+                String::new()
+            };
+            
             spawn_local(async move {
+                // Determine if we need to initialize the conversation metadata
+                if is_new_conversation {
+                    let now = js_sys::Date::now() as i64;
+                    let _ = storage::save_conversation(&storage::StoredConversation {
+                        id: c_id.clone(),
+                        title: title_clone,
+                        created_at: now,
+                        updated_at: now,
+                        message_count: 0,
+                        total_tokens: 0,
+                        checkpoint_tokens: 0,
+                        is_pinned: false,
+                    }).await;
+                }
+                
                 let _ = storage::save_message(&storage::StoredMessage {
                     id: user_msg_id,
-                    conversation_id: c_id,
+                    conversation_id: c_id.clone(),
                     role: "user".to_string(),
                     content: p_clone,
                     timestamp: js_sys::Date::now() as i64,
                     token_count: 0,
                     is_thinking: false,
                 }).await;
+                let _ = storage::increment_message_count(&c_id).await;
+                
+                // Only trigger sidebar refresh AFTER all creations are confirmed in IndexedDB
+                if is_new_conversation {
+                    r_trigger.update(|r| *r += 1);
+                }
             });
             
             // Add empty assistant placeholder
@@ -775,6 +924,7 @@ pub fn ChatView(
                 thinking_content: assistant_thinking,
                 is_thinking: false,
                 token_count: RwSignal::new(0),
+                diagnosis_data: RwSignal::new(None),
             };
             messages.update(|m| m.push(assistant_msg.clone()));
 
@@ -821,8 +971,63 @@ pub fn ChatView(
                 .iter()
                 .any(|c| c.id == "builtin-web-search" && c.enabled);
             
+            // Check if med-triage cog is enabled
+            let med_triage_enabled = cogs_list
+                .iter()
+                .any(|c| c.id == "builtin-med-triage" && c.enabled);
+            
             // Log cog status for debugging
             web_sys::console::log_1(&format!("[Web Search Cog] enabled: {}", web_search_enabled).into());
+            web_sys::console::log_1(&format!("[Med-Triage Cog] enabled: {}", med_triage_enabled).into());
+            
+            // Check if we're in an active medical triage session by looking at last assistant message
+            // We're in triage mode if: last assistant message has a question AND no diagnosis was given yet
+            let last_assistant_was_triage = messages.get_untracked().iter().rev()
+                .filter(|m| matches!(m.role, Role::Assistant))
+                .filter(|m| !m.content.get_untracked().is_empty())  // Skip empty placeholders
+                .next()
+                .map(|m| {
+                    let content = m.content.get_untracked();
+                    // In triage if: asking a question (has ?) AND hasn't given diagnosis yet (no [DIAGNOSIS] tag)
+                    content.contains("?") && !content.contains("[DIAGNOSIS]")
+                })
+                .unwrap_or(false);
+            
+            web_sys::console::log_1(&format!("[Med-Triage Cog] last_assistant_was_triage: {}", last_assistant_was_triage).into());
+            
+            // Check if this is a medical symptom query OR we're continuing a triage session
+            let needs_med_triage = med_triage_enabled && {
+                let p = prompt.to_lowercase();
+                let is_symptom = p.contains("hurt") || p.contains("pain") || p.contains("ache") ||
+                    p.contains("sore") || p.contains("injury") || p.contains("wound") ||
+                    p.contains("swollen") || p.contains("swelling") || p.contains("bruise") ||
+                    p.contains("bleeding") || p.contains("rash") || p.contains("itch") ||
+                    p.contains("cough") || p.contains("fever") || p.contains("cold") ||
+                    p.contains("headache") || p.contains("migraine") || p.contains("nausea") ||
+                    p.contains("dizzy") || p.contains("dizziness") || p.contains("fatigue") ||
+                    p.contains("tired") || p.contains("weak") || p.contains("numb") ||
+                    p.contains("tingling") || p.contains("stiff") || p.contains("cramp") ||
+                    p.contains("burning") || p.contains("throbbing") || p.contains("sharp") ||
+                    p.contains("dull") || p.contains("chronic") || p.contains("acute") ||
+                    p.contains("symptom") || p.contains("diagnosis") || p.contains("medical") ||
+                    p.contains("health") || p.contains("sick") || p.contains("ill") ||
+                    p.contains("my neck") || p.contains("my back") || p.contains("my head") ||
+                    p.contains("my chest") || p.contains("my stomach") || p.contains("my arm") ||
+                    p.contains("my leg") || p.contains("my knee") || p.contains("my shoulder") ||
+                    p.contains("my hand") || p.contains("my foot") || p.contains("my eye") ||
+                    p.contains("my ear") || p.contains("my throat") || p.contains("my heart") ||
+                    p.contains("neck is") || p.contains("back is") || p.contains("head is") ||
+                    p.contains("chest is") || p.contains("stomach is") || p.contains("arm is") ||
+                    p.contains("leg is") || p.contains("knee is") || p.contains("shoulder is");
+                
+                // Activate if: new symptom OR continuing triage session (and not ending it)
+                let is_continuing = last_assistant_was_triage && !p.contains("stop") && !p.contains("cancel") && !p.contains("never mind");
+                web_sys::console::log_1(&format!("[Med-Triage Cog] needs_triage: {}, continuing: {}, prompt: {}", is_symptom, is_continuing, p).into());
+                is_symptom || is_continuing
+            };
+            
+            // Store med-triage flag for use in async block
+            let is_med_triage = needs_med_triage;
             
             // Keywords that suggest the query needs web search
             let needs_search = web_search_enabled && {
@@ -860,7 +1065,104 @@ pub fn ChatView(
                 let mut agentic_results = None;
                 let mut cached_5w1h = None;
                 
-                let final_prompt = if needs_search {
+                // Build the final prompt - inject medical triage system prompt if needed
+                let final_prompt = if is_med_triage {
+                    web_sys::console::log_1(&format!("[Med-Triage Cog] Injecting triage prompt for: {}", prompt).into());
+                    
+                    // Build conversation history for context
+                    let msgs = messages.get_untracked();
+                    let mut triage_history = String::new();
+                    
+                    // Get recent messages for context (last 10 messages max)
+                    for msg in msgs.iter().rev().take(10).collect::<Vec<_>>().iter().rev() {
+                        let content = msg.content.get_untracked();
+                        if content.is_empty() { continue; }
+                        
+                        match msg.role {
+                            Role::User => {
+                                triage_history.push_str(&format!("User: {}\n", content));
+                            }
+                            Role::Assistant => {
+                                triage_history.push_str(&format!("Assistant: {}\n", content));
+                            }
+                        }
+                    }
+                    
+                    // Count actual Q&A exchanges
+                    let user_count = triage_history.matches("User:").count();
+                    let assistant_count = triage_history.matches("Assistant:").count();
+                    let exchange_count = user_count.min(assistant_count);
+                    
+                    web_sys::console::log_1(&format!("[Med-Triage Cog] Exchange count: {}, History:\n{}", exchange_count, triage_history).into());
+                    
+                    // Check if user has already answered questions (multiple lines in their response)
+                    let user_answers = triage_history.lines()
+                        .filter(|l| l.starts_with("User:"))
+                        .skip(1) // Skip initial symptom
+                        .count();
+                    
+                    // If exchange_count >= 2 OR user has provided detailed answers, give diagnosis
+                    if exchange_count >= 2 || user_answers >= 1 {
+                        // Activate med-triage loading state with fun facts
+                        med_triage_analyzing.set(true);
+                        med_triage_fact.set(get_random_health_fact().to_string());
+                        // Start rotating fun facts every 4 seconds
+                        if let Some(window) = web_sys::window() {
+                            let fact_sig = med_triage_fact;
+                            let fact_closure = Closure::wrap(Box::new(move || {
+                                fact_sig.set(get_random_health_fact().to_string());
+                            }) as Box<dyn FnMut()>);
+                            let handle = window
+                                .set_interval_with_callback_and_timeout_and_arguments_0(
+                                    fact_closure.as_ref().unchecked_ref(),
+                                    4000,
+                                )
+                                .unwrap_or(-1);
+                            fact_closure.forget();
+                            med_triage_fact_timer.set(Some(handle));
+                        }
+
+                        // Enough questions answered - provide detailed diagnosis
+                        format!(
+                            "CONVERSATION SO FAR:\n{}\n\n\
+                            You are a medical triage assistant. Based on the conversation above, diagnose the condition.\n\n\
+                            CRITICAL RULE - BODY PART MATCHING:\n\
+                            The condition you diagnose MUST affect the SAME body part the user mentioned.\n\
+                            - If user says \"foot hurts\" → diagnose a FOOT condition (Plantar Fasciitis, Sprain, Tendinitis) NOT Gastritis or Stomach condition.\n\
+                            - If user says \"headache\" → diagnose a HEAD condition (Migraine, Tension Headache) NOT Foot condition.\n\
+                            - If user says \"chest pain\" → diagnose a CHEST condition (Angina, Costochondritis) NOT Stomach condition.\n\
+                            The condition MUST be anatomically related to the body part the user described.\n\n\
+                            RULES:\n\
+                            1. Do NOT repeat the user's symptom as the condition name. Identify a SPECIFIC medical condition.\n\
+                            2. Each array item MUST be unique. DO NOT repeat or rephrase the same item.\n\
+                            3. Keep all text SHORT. Maximum 3 items per array.\n\n\
+                            Output ONLY this JSON. No other text. STOP after [/DIAGNOSIS]:\n\
+                            [DIAGNOSIS]{{\"condition\":\"Specific Condition\",\"severity\":50,\"commonality\":50,\"recovery\":50,\"recommendations\":[\"rec1\",\"rec2\",\"rec3\"],\"warning_signs\":[\"sign1\",\"sign2\"],\"differentials\":[{{\"condition\":\"Alt Condition\",\"likelihood\":30}}]}}[/DIAGNOSIS]\n\n\
+                            Rules:\n\
+                            - severity, commonality, recovery: 0-100\n\
+                            - recommendations: 3 items max, all different\n\
+                            - warning_signs: 2 items max, all different\n\
+                            - differentials: 1-2 items\n\
+                            - NO repeated items. STOP after [/DIAGNOSIS].",
+                            triage_history
+                        )
+                    } else {
+                        // Generate ALL remaining questions at once as a questionnaire
+                        format!(
+                            "The user reports: \"{}\"\n\n\
+                            Generate 4 follow-up questions about this symptom. Each question must mention the body part from the symptom above.\n\
+                            Do NOT answer the questions. Only write the questions.\n\
+                            Do NOT use brackets or placeholders. Write actual questions.\n\n\
+                            Example for foot pain:\n\
+                            1. When did your foot start hurting?\n\
+                            2. How severe is your foot pain on a scale of 1-10?\n\
+                            3. Which part of your foot hurts the most?\n\
+                            4. Does walking make your foot pain worse?\n\n\
+                            Now write 4 questions for the symptom above. Output ONLY the numbered questions.",
+                            prompt
+                        )
+                    }
+                } else if needs_search {
                     // Try to recall cached 5W1H context before spinning up search
                     is_searching_sig.set(true);
                     let a_status = agentic_status;
@@ -921,7 +1223,7 @@ pub fn ChatView(
                 let args = GenerateArgs {
                     request: GenerateRequest {
                         prompt: final_prompt,
-                        max_new_tokens: 1024,
+                        max_new_tokens: 180,
                         sampling: sam,
                         sparsity: sp,
                         history,
@@ -930,6 +1232,7 @@ pub fn ChatView(
                         agentic_search_results: agentic_results,
                         cached_5w1h,
                         use_custom_sampling: Some(use_custom_sampling.get_untracked()),
+                        agentic_mode: Some(autopilot_enabled.get_untracked()),
                     },
                 };
                 if let Err(e) = tauri_bridge::invoke_unit("generate_stream", &args).await {
@@ -953,7 +1256,68 @@ pub fn ChatView(
     };
 
     view! {
-        <div style="display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;">
+        <div style="display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;position:relative;">
+
+            // Background Jarvis visuals for autopilot (pure Rust canvas)
+            <Show when=move || autopilot_enabled.get()>
+                <div style="position:absolute;inset:0;z-index:0;pointer-events:none;overflow:hidden;">
+                    // Top half: crisp, full opacity
+                    <div style="position:absolute;top:0;left:0;right:0;height:55%;overflow:hidden;opacity:0.55;mix-blend-mode:screen;">
+                        <crate::components::jarvis::JarvisCanvas model_id=model_id is_generating=is_generating is_thinking=is_thinking />
+                    </div>
+                    // Bottom half: blurred fade for depth
+                    <div style="position:absolute;bottom:0;left:0;right:0;height:55%;overflow:hidden;opacity:0.2;filter:blur(6px);mix-blend-mode:screen;-webkit-mask-image:linear-gradient(to bottom, rgba(0,0,0,0.6), transparent);mask-image:linear-gradient(to bottom, rgba(0,0,0,0.6), transparent);">
+                        <div style="position:relative;width:100%;height:100%;margin-top:-45%;">
+                            <crate::components::jarvis::JarvisCanvas model_id=model_id is_generating=is_generating is_thinking=is_thinking />
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // ── Agentic Mode Premium Animation ───────────────────────────────────
+            <Show when=move || autopilot_enabled.get() && is_generating.get()>
+                <div class="agentic-container" style="animation: fadeInUp 0.3s ease both;">
+                    // Scan line effect
+                    <div class="agentic-scan-line"></div>
+                    
+                    // Orbital animation system
+                    <div class="agentic-orbital-system">
+                        // Pulse rings
+                        <div class="agentic-pulse-ring"></div>
+                        <div class="agentic-pulse-ring"></div>
+                        <div class="agentic-pulse-ring"></div>
+                        
+                        // Particles
+                        <div class="agentic-particles">
+                            <div class="agentic-particle"></div>
+                            <div class="agentic-particle"></div>
+                            <div class="agentic-particle"></div>
+                            <div class="agentic-particle"></div>
+                            <div class="agentic-particle"></div>
+                            <div class="agentic-particle"></div>
+                        </div>
+                        
+                        // Orbital rings
+                        <div class="agentic-ring agentic-ring-1"></div>
+                        <div class="agentic-ring agentic-ring-2"></div>
+                        <div class="agentic-ring agentic-ring-3"></div>
+                        
+                        // Core
+                        <div class="agentic-core"></div>
+                    </div>
+                    
+                    // Status text
+                    <div class="agentic-text-container">
+                        <span class="agentic-label">Agentic Mode Active</span>
+                        <span class="agentic-status agentic-status-cursor">
+                            {move || {
+                                let status = agentic_status.get();
+                                status.unwrap_or_else(|| "Processing...".to_string())
+                            }}
+                        </span>
+                    </div>
+                </div>
+            </Show>
 
             // ── Tool Calling UI (Web Search Progress) ───────────────────────────
             <Show when=move || !search_results.get().is_empty()>
@@ -1165,14 +1529,15 @@ pub fn ChatView(
                 padding:24px;
                 display:flex;flex-direction:column;gap:16px;
                 min-height:0;
+                position:relative;
+                z-index:1;
             ">
                 // Empty state - only count non-thinking messages
                 <Show when=move || messages.get().iter().filter(|m| !m.is_thinking).count() == 0>
-                    <div style="
-                        flex:1;display:flex;flex-direction:column;
-                        align-items:center;justify-content:center;
-                        gap:16px;opacity:.6;padding-top:60px;
-                    ">
+                    <div style=move || format!(
+                        "flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;opacity:.6;padding-top:{}px;",
+                        if autopilot_enabled.get() { 280 } else { 60 }
+                    )>
                         <div style="
                             width:56px;height:56px;
                             display:flex;align-items:center;justify-content:center;
@@ -1292,7 +1657,7 @@ pub fn ChatView(
                                     let has_content = !msg.content.get().is_empty();
                                     let has_thinking = !msg.thinking_content.get().is_empty();
                                     
-                                    if is_user || has_content || (is_last && is_generating.get() && !is_thinking.get() && has_thinking) {
+                                    if is_user || (has_content && !(is_last && is_generating.get() && med_triage_analyzing.get())) || (is_last && is_generating.get() && !is_thinking.get() && has_thinking) {
                                         view! {
                                             <div style=if is_user {
                                                 "background:linear-gradient(135deg,rgba(255,69,0,.12),rgba(255,140,0,.1));border:1px solid rgba(255,107,43,.2);border-radius:16px 16px 4px 16px;padding:12px 16px;font-size:14px;line-height:1.65;white-space:pre-wrap;word-break:break-word;color:var(--text-1);"
@@ -1306,29 +1671,252 @@ pub fn ChatView(
                                                     } else {
                                                         let sanitized = sanitize_think_tags(&text);
                                                         
+                                                        // Check for diagnosis data to render chart
+                                                        let diagnosis = parse_diagnosis_from_text(&sanitized);
+                                                        
+                                                        // Remove [DIAGNOSIS]...[/DIAGNOSIS] block from display text
+                                                        // Uses robust normalization to handle malformed tags from 0.5B model
+                                                        let display_text = if diagnosis.is_some() {
+                                                            strip_diagnosis_block(&sanitized)
+                                                        } else {
+                                                            sanitized.clone()
+                                                        };
+                                                        
                                                         // Inject a unique text placeholder before markdown parsing so that
                                                         // the cursor stays semantically inline (inside lists, code blocks, etc.)
                                                         let html = if is_last && is_generating.get() && !is_thinking.get() {
-                                                            let mk_with_cursor = format!("{}FRUSTCURSORPLACEHOLDER", sanitized);
+                                                            let mk_with_cursor = format!("{}FRUSTCURSORPLACEHOLDER", display_text);
                                                             let parsed = markdown_to_html(&mk_with_cursor);
                                                             parsed.replace("FRUSTCURSORPLACEHOLDER", "<span class=\"typing-cursor\"></span>")
                                                         } else {
-                                                            markdown_to_html(&sanitized)
+                                                            markdown_to_html(&display_text)
                                                         };
                                                         
-                                                        view! { <div class="markdown-content" inner_html=html></div> }.into_any()
+                                                        // Render diagnosis chart if present (CSS-based visualization)
+                                                        let diagnosis_chart = if let Some(ref diag) = diagnosis {
+                                                            let condition = diag.condition.clone();
+                                                            let severity = diag.severity;
+                                                            let commonality = diag.commonality;
+                                                            let recovery = diag.recovery;
+                                                            let summary = diag.description.clone();
+                                                            let recommendations = diag.recommendations.clone();
+                                                            let warning_signs = diag.warning_signs.clone();
+                                                            let differentials = diag.differential_diagnoses.clone();
+                                                            let home_remedies = diag.home_remedies.clone();
+                                                            
+                                                            // Severity: high=red, mid=yellow, low=green
+                                                            let severity_color = if severity > 66.0 { "#ff4757" } else if severity > 33.0 { "#ffa502" } else { "#2ed573" };
+                                                            // Commonality: high=green, mid=yellow, low=red
+                                                            let common_color = if commonality > 66.0 { "#2ed573" } else if commonality > 33.0 { "#ffa502" } else { "#ff4757" };
+                                                            // Recovery: high=green, mid=yellow, low=red
+                                                            let recovery_color = if recovery > 66.0 { "#2ed573" } else if recovery > 33.0 { "#ffa502" } else { "#ff4757" };
+                                                            
+                                                            view! {
+                                                                <div style="margin-top:16px;padding:20px;background:linear-gradient(135deg,rgba(0,200,150,0.08),rgba(0,150,200,0.05));border-radius:12px;border:1px solid rgba(0,200,150,0.25);">
+                                                                    // Header with condition name
+                                                                    <div style="font-size:16px;font-weight:700;color:var(--or-3);margin-bottom:16px;display:flex;align-items:center;gap:8px;">
+                                                                        <span style="font-size:20px;">"🔬"</span>
+                                                                        <span>"Assessment: " {condition}</span>
+                                                                    </div>
+                                                                    
+                                                                    // Visual metrics with circular progress indicators
+                                                                    <div style="display:flex;justify-content:space-around;gap:12px;margin-bottom:16px;">
+                                                                        // Severity metric
+                                                                        <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
+                                                                            <div style="position:relative;width:70px;height:70px;">
+                                                                                <svg viewBox="0 0 36 36" style="width:70px;height:70px;transform:rotate(-90deg);">
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="3"></circle>
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke=severity_color stroke-width="3" stroke-dasharray=format!("{} 100", severity) stroke-linecap="round"></circle>
+                                                                                </svg>
+                                                                                <div style=format!("position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:14px;font-weight:600;color:{};", severity_color)>
+                                                                                    {format!("{:.0}%", severity)}
+                                                                                </div>
+                                                                            </div>
+                                                                            <span style="font-size:11px;color:var(--text-3);font-weight:500;">"Severity"</span>
+                                                                        </div>
+                                                                        
+                                                                        // Commonality metric
+                                                                        <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
+                                                                            <div style="position:relative;width:70px;height:70px;">
+                                                                                <svg viewBox="0 0 36 36" style="width:70px;height:70px;transform:rotate(-90deg);">
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="3"></circle>
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke=common_color stroke-width="3" stroke-dasharray=format!("{} 100", commonality) stroke-linecap="round"></circle>
+                                                                                </svg>
+                                                                                <div style=format!("position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:14px;font-weight:600;color:{};", common_color)>
+                                                                                    {format!("{:.0}%", commonality)}
+                                                                                </div>
+                                                                            </div>
+                                                                            <span style="font-size:11px;color:var(--text-3);font-weight:500;">"Common"</span>
+                                                                        </div>
+                                                                        
+                                                                        // Recovery metric
+                                                                        <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
+                                                                            <div style="position:relative;width:70px;height:70px;">
+                                                                                <svg viewBox="0 0 36 36" style="width:70px;height:70px;transform:rotate(-90deg);">
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="3"></circle>
+                                                                                    <circle cx="18" cy="18" r="15.5" fill="none" stroke=recovery_color stroke-width="3" stroke-dasharray=format!("{} 100", recovery) stroke-linecap="round"></circle>
+                                                                                </svg>
+                                                                                <div style=format!("position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:14px;font-weight:600;color:{};", recovery_color)>
+                                                                                    {format!("{:.0}%", recovery)}
+                                                                                </div>
+                                                                            </div>
+                                                                            <span style="font-size:11px;color:var(--text-3);font-weight:500;">"Recovery"</span>
+                                                                        </div>
+                                                                    </div>
+                                                                    
+                                                                    // Summary
+                                                                    <div style="padding:12px;background:rgba(0,0,0,0.2);border-radius:8px;font-size:13px;color:var(--text-2);line-height:1.6;margin-bottom:14px;">
+                                                                        {summary}
+                                                                    </div>
+
+                                                                    // Recommendations
+                                                                    {if !recommendations.is_empty() {
+                                                                        let rec_items = recommendations.clone();
+                                                                        view! {
+                                                                            <div style="margin-bottom:14px;">
+                                                                                <div style="font-size:12px;font-weight:600;color:#2ed573;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+                                                                                    <span>"💡"</span>
+                                                                                    <span>"Recommendations"</span>
+                                                                                </div>
+                                                                                <div style="padding-left:4px;">
+                                                                                    {rec_items.into_iter().map(|rec| {
+                                                                                        view! {
+                                                                                            <div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:6px;font-size:12px;color:var(--text-2);line-height:1.5;">
+                                                                                                <span style="color:#2ed573;flex-shrink:0;margin-top:2px;">"•"</span>
+                                                                                                <span>{rec}</span>
+                                                                                            </div>
+                                                                                        }
+                                                                                    }).collect::<Vec<_>>()}
+                                                                                </div>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! { <span></span> }.into_any()
+                                                                    }}
+
+                                                                    // Warning Signs
+                                                                    {if !warning_signs.is_empty() {
+                                                                        let warn_items = warning_signs.clone();
+                                                                        view! {
+                                                                            <div style="margin-bottom:14px;">
+                                                                                <div style="font-size:12px;font-weight:600;color:#ffa502;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+                                                                                    <span>"🚨"</span>
+                                                                                    <span>"Warning Signs — Seek Urgent Care If"</span>
+                                                                                </div>
+                                                                                <div style="padding:10px 12px;background:rgba(255,165,2,0.08);border-radius:8px;border-left:3px solid #ffa502;">
+                                                                                    {warn_items.into_iter().map(|sign| {
+                                                                                        view! {
+                                                                                            <div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:6px;font-size:12px;color:var(--text-2);line-height:1.5;">
+                                                                                                <span style="color:#ffa502;flex-shrink:0;margin-top:2px;">"⚠"</span>
+                                                                                                <span>{sign}</span>
+                                                                                            </div>
+                                                                                        }
+                                                                                    }).collect::<Vec<_>>()}
+                                                                                </div>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! { <span></span> }.into_any()
+                                                                    }}
+
+                                                                    // Differential Diagnoses
+                                                                    {if !differentials.is_empty() {
+                                                                        let diff_items = differentials.clone();
+                                                                        view! {
+                                                                            <div style="margin-bottom:14px;">
+                                                                                <div style="font-size:12px;font-weight:600;color:#a55eea;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+                                                                                    <span>"🔄"</span>
+                                                                                    <span>"Also Consider"</span>
+                                                                                </div>
+                                                                                <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                                                                                    {diff_items.into_iter().map(|diff| {
+                                                                                        let likelihood_color = if diff.likelihood > 60.0 { "#a55eea" } else if diff.likelihood > 30.0 { "#5352ed" } else { "var(--text-4)" };
+                                                                                        view! {
+                                                                                            <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;background:rgba(165,94,234,0.1);border-radius:6px;border:1px solid rgba(165,94,234,0.2);">
+                                                                                                <span style="font-size:12px;color:var(--text-2);">{diff.condition.clone()}</span>
+                                                                                                <span style=format!("font-size:10px;font-weight:600;color:{};", likelihood_color)>{format!("{:.0}%", diff.likelihood)}</span>
+                                                                                            </div>
+                                                                                        }
+                                                                                    }).collect::<Vec<_>>()}
+                                                                                </div>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! { <span></span> }.into_any()
+                                                                    }}
+                                                                    
+                                                                    // Home Remedies (only for non-serious diagnoses)
+                                                                    {if !home_remedies.is_empty() {
+                                                                        let remedy_items = home_remedies.clone();
+                                                                        view! {
+                                                                            <div style="margin-bottom:14px;">
+                                                                                <div style="font-size:12px;font-weight:600;color:#2ed573;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+                                                                                    <span>"🏠"</span>
+                                                                                    <span>"Home Remedies"</span>
+                                                                                </div>
+                                                                                <div style="padding:10px 12px;background:rgba(46,213,115,0.08);border-radius:8px;border-left:3px solid #2ed573;">
+                                                                                    {remedy_items.into_iter().map(|remedy| {
+                                                                                        view! {
+                                                                                            <div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:6px;font-size:12px;color:var(--text-2);line-height:1.5;">
+                                                                                                <span style="color:#2ed573;flex-shrink:0;margin-top:2px;">"✦"</span>
+                                                                                                <span>{remedy}</span>
+                                                                                            </div>
+                                                                                        }
+                                                                                    }).collect::<Vec<_>>()}
+                                                                                </div>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        view! { <span></span> }.into_any()
+                                                                    }}
+
+                                                                    // Disclaimer — prominent warning banner
+                                                                    <div style="display:flex;align-items:center;gap:10px;padding:12px 14px;background:rgba(255,71,87,0.1);border:1px solid rgba(255,71,87,0.3);border-radius:8px;margin-top:4px;">
+                                                                        <span style="font-size:18px;flex-shrink:0;">"⚠️"</span>
+                                                                        <span style="font-size:13px;font-weight:600;color:#ff6b81;line-height:1.4;">"This is informational only and NOT a medical diagnosis. Consult a healthcare professional for proper diagnosis and treatment."</span>
+                                                                    </div>
+                                                                </div>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! { <span></span> }.into_any()
+                                                        };
+                                                        
+                                                        view! {
+                                                            <>
+                                                                <div class="markdown-content" inner_html=html></div>
+                                                                {diagnosis_chart}
+                                                            </>
+                                                        }.into_any()
                                                     }
                                                 }}
                                             </div>
                                         }.into_any()
-                                    } else if is_last && is_generating.get() && !is_thinking.get() && !has_content && !has_thinking {
-                                        view! {
-                                            <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 18px;display:inline-flex;gap:5px;align-items:center;">
-                                                <span class="typing-dot" style="background:var(--or-2);animation-delay:0s;"></span>
-                                                <span class="typing-dot" style="background:var(--or-3);animation-delay:.24s;"></span>
-                                                <span class="typing-dot" style="background:var(--or-4);animation-delay:.48s;"></span>
-                                            </div>
-                                        }.into_any()
+                                    } else if is_last && is_generating.get() && !is_thinking.get() && (!has_content || med_triage_analyzing.get()) && !has_thinking {
+                                        if med_triage_analyzing.get() {
+                                            view! {
+                                                <div style="background:linear-gradient(135deg,rgba(0,200,150,0.08),rgba(0,150,200,0.05));border:1px solid rgba(0,200,150,0.25);border-radius:16px 16px 16px 4px;padding:16px 20px;max-width:380px;">
+                                                    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
+                                                        <div style="width:28px;height:28px;border:3px solid rgba(0,200,150,0.3);border-top-color:var(--or-3);border-radius:50%;animation:spin 1s linear infinite;"></div>
+                                                        <span style="font-size:14px;font-weight:600;color:var(--or-3);">"Analyzing symptoms..."</span>
+                                                    </div>
+                                                    <div style="padding:10px 12px;background:rgba(0,0,0,0.2);border-radius:8px;border-left:3px solid rgba(0,200,150,0.4);">
+                                                        <div style="font-size:12px;text-transform:uppercase;letter-spacing:1.2px;color:rgba(0,200,150,0.8);margin-bottom:6px;font-weight:600;">"💡 Did you know?"</div>
+                                                        <div style="font-size:12px;color:var(--text-2);line-height:1.5;">{move || med_triage_fact.get()}</div>
+                                                    </div>
+                                                </div>
+                                                <style>{"
+                                                    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+                                                "}</style>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:16px 16px 16px 4px;padding:12px 18px;display:inline-flex;gap:5px;align-items:center;">
+                                                    <span class="typing-dot" style="background:var(--or-2);animation-delay:0s;"></span>
+                                                    <span class="typing-dot" style="background:var(--or-3);animation-delay:.24s;"></span>
+                                                    <span class="typing-dot" style="background:var(--or-4);animation-delay:.48s;"></span>
+                                                </div>
+                                            }.into_any()
+                                        }
                                     } else {
                                         view! { <span></span> }.into_any()
                                     }

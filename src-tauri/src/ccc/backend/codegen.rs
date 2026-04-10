@@ -2,10 +2,25 @@
 //!
 //! Pure-Rust encoding of x86_64 instructions into a raw `Vec<u8>` byte buffer.
 //! NO external assembler, NO temp files, NO shell commands.
+//!
+//! ## Gas Metering (Control Flow Metering)
+//!
+//! The code generator implements a gas meter to prevent infinite loops in JIT code.
+//! Each basic block decrements the gas counter and traps if it reaches zero.
+//! The sentinel value `i64::MIN` is used to signal "out of gas" to the sandbox.
 
-use super::ir::{IrGraph, Value, Idx, BasicBlock, Instruction, Opcode, Type, Operand};
+use super::ir::{IrGraph, Value, Idx, BasicBlock, Instruction, Opcode, Type, Operand, Function};
 use super::regalloc::{AllocationResult, PhysicalReg};
 use std::collections::HashMap;
+
+/// Default gas limit for JIT execution (10 million basic block visits)
+pub const DEFAULT_GAS_LIMIT: i64 = 10_000_000;
+
+/// Sentinel value returned when gas is exhausted
+pub const GAS_EXHAUSTED_SENTINEL: i64 = i64::MIN;
+
+/// Label for the out-of-fuel trap
+const OUT_OF_FUEL_LABEL: &str = ".L_out_of_fuel_trap";
 
 /// REX prefix bits
 const REX_W: u8 = 0x48;  // 64-bit operand size
@@ -414,7 +429,7 @@ impl NativeCodeEmitter {
     pub fn jmp_label(&mut self, label: &str) -> &mut Self {
         self.emit_byte(0xE9);
         self.pending_jumps.push((self.buffer.len(), label.to_string()));
-        self.emit_i32(0) // Placeholder, will be patched
+        self.emit_i32(0); // Placeholder, will be patched
         self
     }
 
@@ -793,8 +808,13 @@ impl NativeCodeGenerator {
         }
     }
 
-    /// Generate native code from IR graph
+    /// Generate native code from IR graph with gas metering
     pub fn generate(&mut self, graph: &IrGraph, allocation: AllocationResult) -> Result<JitCode, String> {
+        self.generate_with_gas(graph, allocation, DEFAULT_GAS_LIMIT)
+    }
+
+    /// Generate native code from IR graph with custom gas limit
+    pub fn generate_with_gas(&mut self, graph: &IrGraph, allocation: AllocationResult, gas_limit: i64) -> Result<JitCode, String> {
         self.allocation = Some(allocation.clone());
         self.block_labels.clear();
         self.label_counter = 0;
@@ -818,9 +838,15 @@ impl NativeCodeGenerator {
         // Emit prologue
         emitter.emit_prologue(allocation.stack_frame_size, &used_callee);
 
+        // === GAS METER INITIALIZATION ===
+        // Load the gas limit into R11 (volatile register, not used for allocation)
+        // R11 will hold the remaining gas counter
+        emitter.mov_ri64(PhysicalReg::R11, gas_limit);
+
         // Generate code for each function (for now, just the first one)
-        if !graph.functions.is_empty() {
-            let func = &graph.functions[0];
+        if !graph.functions().is_empty() {
+            let first_func_id = Idx::<Function>::new(0);
+            let func = &graph.functions()[first_func_id];
             
             // Assign labels to blocks
             for (idx, block_id) in func.blocks.iter().enumerate() {
@@ -834,7 +860,18 @@ impl NativeCodeGenerator {
             }
         }
 
+        // === OUT OF FUEL TRAP ===
+        // Define the trap label that handles gas exhaustion
+        emitter.define_label(OUT_OF_FUEL_LABEL);
+        
+        // Move the sentinel value (i64::MIN) into RAX to signal gas exhaustion
+        emitter.mov_ri64(PhysicalReg::Rax, GAS_EXHAUSTED_SENTINEL);
+        
+        // Emit epilogue to clean up and return
+        emitter.emit_epilogue(&used_callee);
+
         // Emit epilogue (in case function doesn't have explicit return)
+        // This is the normal exit path
         emitter.emit_epilogue(&used_callee);
 
         let code = emitter.finalize()?;
@@ -848,7 +885,7 @@ impl NativeCodeGenerator {
         })
     }
 
-    /// Generate code for a basic block
+    /// Generate code for a basic block with gas metering toll booth
     fn generate_block(
         &mut self,
         graph: &IrGraph,
@@ -856,19 +893,26 @@ impl NativeCodeGenerator {
         emitter: &mut NativeCodeEmitter,
         allocation: &AllocationResult,
     ) -> Result<(), String> {
-        let block = &graph.blocks[block_id.idx() as usize];
+        let block = &graph.blocks[block_id];
 
         // Emit block label
         if let Some(label) = self.block_labels.get(&block_id) {
             emitter.define_label(label);
         }
 
+        // === TOLL BOOTH: Gas meter check at the top of EVERY basic block ===
+        // SUB R11, 1 - Decrement gas counter
+        emitter.sub_ri(PhysicalReg::R11, 1);
+        
+        // JZ .L_out_of_fuel_trap - Jump to trap if gas is zero
+        emitter.je_label(OUT_OF_FUEL_LABEL);
+
         // Generate phi moves
         self.generate_phi_moves(graph, block_id, emitter, allocation);
 
         // Generate instructions
-        for instr_ptr in &block.instructions {
-            let instr = &graph.instructions[instr_ptr.idx() as usize];
+        for &instr_id in &block.instructions {
+            let instr = &graph.instructions[instr_id];
             self.generate_instruction(graph, instr, emitter, allocation)?;
         }
 
@@ -883,7 +927,7 @@ impl NativeCodeGenerator {
         emitter: &mut NativeCodeEmitter,
         allocation: &AllocationResult,
     ) {
-        let block = &graph.blocks[block_id.idx() as usize];
+        let block = &graph.blocks[block_id];
 
         for phi in &block.phis {
             let dest = allocation.vreg_to_preg.get(&phi.result);
@@ -931,7 +975,7 @@ impl NativeCodeGenerator {
             Opcode::Br => {
                 // Unconditional branch
                 if let Some(Operand::Value(v)) = instr.operands.first() {
-                    if let Some(label) = self.block_labels.get(&Idx::<BasicBlock>(v.num)) {
+                    if let Some(label) = self.block_labels.get(&Idx::<BasicBlock>::new(v.num)) {
                         emitter.jmp_label(label);
                     }
                 }
@@ -939,17 +983,17 @@ impl NativeCodeGenerator {
 
             Opcode::BrCond => {
                 // Conditional branch
-                if let (Some(cond), Some(true_val), Some(false_val)) = 
+                if let (Some(cond), Some(true_val), Some(false_val)) =
                     (instr.operands.get(0), instr.operands.get(1), instr.operands.get(2)) {
                     
                     if let (Operand::Value(cv), Operand::Value(tv), Operand::Value(fv)) = (cond, true_val, false_val) {
                         let cond_reg = get_reg_or(cv, PhysicalReg::Rax);
                         emitter.test_rr(cond_reg, cond_reg);
                         
-                        if let Some(true_label) = self.block_labels.get(&Idx::<BasicBlock>(tv.num)) {
+                        if let Some(true_label) = self.block_labels.get(&Idx::<BasicBlock>::new(tv.num)) {
                             emitter.jne_label(true_label);
                         }
-                        if let Some(false_label) = self.block_labels.get(&Idx::<BasicBlock>(fv.num)) {
+                        if let Some(false_label) = self.block_labels.get(&Idx::<BasicBlock>::new(fv.num)) {
                             emitter.jmp_label(false_label);
                         }
                     }
@@ -1038,7 +1082,7 @@ impl NativeCodeGenerator {
 
             Opcode::Div => {
                 // Division: RAX = dividend, RDX:RAX after CQO
-                if let (Some(dest), Some(lhs), Some(rhs)) = 
+                if let (Some(dest), Some(lhs), Some(rhs)) =
                     (instr.result, instr.operands.get(0), instr.operands.get(1)) {
                     
                     if let (Operand::Value(lv), Operand::Value(rv)) = (lhs, rhs) {
@@ -1053,7 +1097,7 @@ impl NativeCodeGenerator {
                             emitter.idiv_r(rhs_reg);
                         }
                         
-                        let dest_reg = get_reg_or(dest, PhysicalReg::Rax);
+                        let dest_reg = get_reg_or(&dest, PhysicalReg::Rax);
                         if dest_reg != PhysicalReg::Rax {
                             emitter.mov_rr(dest_reg, PhysicalReg::Rax);
                         }
@@ -1168,7 +1212,7 @@ impl NativeCodeGenerator {
             Opcode::Copy => {
                 if let (Some(dest), Some(src)) = (instr.result, instr.operands.first()) {
                     if let Operand::Value(sv) = src {
-                        let dest_reg = get_reg_or(dest, PhysicalReg::Rax);
+                        let dest_reg = get_reg_or(&dest, PhysicalReg::Rax);
                         let src_reg = get_reg_or(sv, dest_reg);
                         if dest_reg != src_reg {
                             emitter.mov_rr(dest_reg, src_reg);

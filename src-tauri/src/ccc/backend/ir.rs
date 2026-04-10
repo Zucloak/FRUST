@@ -29,8 +29,17 @@ use serde::{Deserialize, Serialize};
 // ─── Arena Allocation ───────────────────────────────────────────────────────
 
 /// Stable index into an arena.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Idx<T>(pub u32, std::marker::PhantomData<T>);
+#[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Idx<T>(pub u32, #[serde(skip)] pub std::marker::PhantomData<T>);
+
+// Manual implementations to allow Copy/Clone without requiring T: Copy/Clone
+impl<T> Clone for Idx<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Idx<T> {}
 
 impl<T> Idx<T> {
     pub fn new(idx: u32) -> Self {
@@ -41,13 +50,17 @@ impl<T> Idx<T> {
         self.0
     }
     
+    pub fn idx(self) -> u32 {
+        self.0
+    }
+    
     pub fn as_usize(self) -> usize {
         self.0 as usize
     }
 }
 
 /// Arena allocator for a single type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Arena<T> {
     items: Vec<T>,
 }
@@ -77,6 +90,10 @@ impl<T> Arena<T> {
     
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+    
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
     
     pub fn iter(&self) -> impl Iterator<Item = (Idx<T>, &T)> {
@@ -111,7 +128,7 @@ impl<T> std::ops::IndexMut<Idx<T>> for Arena<T> {
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 /// Primitive types for the IR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Type {
     Void,
     I1,      // Boolean
@@ -122,8 +139,22 @@ pub enum Type {
     F32,
     F64,
     Ptr,     // Generic pointer
-    Array { elem: Type, size: u32 },
-    Struct { fields: Vec<Type> },
+    // Simplified array - element type as simple enum (no nested arrays for now)
+    Array { elem_ty: SimpleType, size: u32 },
+}
+
+/// Simple types that can be array elements (no nesting)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SimpleType {
+    Void,
+    I1,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Ptr,
 }
 
 impl Type {
@@ -138,8 +169,7 @@ impl Type {
             Type::F32 => 4,
             Type::F64 => 8,
             Type::Ptr => 8,
-            Type::Array { elem, size } => elem.size_bytes() * size,
-            Type::Struct { fields } => fields.iter().map(|f| f.size_bytes()).sum(),
+            Type::Array { elem_ty, size } => elem_ty.size_bytes() * size,
         }
     }
     
@@ -156,10 +186,26 @@ impl Type {
     }
 }
 
+impl SimpleType {
+    pub fn size_bytes(&self) -> u32 {
+        match self {
+            SimpleType::Void => 0,
+            SimpleType::I1 => 1,
+            SimpleType::I8 => 1,
+            SimpleType::I16 => 2,
+            SimpleType::I32 => 4,
+            SimpleType::I64 => 8,
+            SimpleType::F32 => 4,
+            SimpleType::F64 => 8,
+            SimpleType::Ptr => 8,
+        }
+    }
+}
+
 // ─── SSA Values ─────────────────────────────────────────────────────────────
 
 /// An SSA value - a unique identifier for a computed result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Value {
     /// The function this value belongs to.
     pub func: Idx<Function>,
@@ -178,18 +224,99 @@ impl Value {
 // ─── Operands ───────────────────────────────────────────────────────────────
 
 /// An operand to an instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operand {
     /// An SSA value.
     Value(Value),
     /// A constant integer.
     ConstI(i64),
-    /// A constant float.
-    ConstF(f64),
+    /// A constant float (stored as bits for Eq/Hash).
+    ConstF(u64), // f64 bits for Eq/Hash compatibility
     /// A constant pointer (address).
     ConstPtr(u64),
     /// Undefined/poison value.
     Undef,
+}
+
+impl Operand {
+    /// Create a float operand from f64
+    pub fn from_f64(val: f64) -> Self {
+        Operand::ConstF(val.to_bits())
+    }
+    
+    /// Get f64 value if this is a float constant
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Operand::ConstF(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+    
+    /// Compare for equality (handles float specially)
+    pub fn eq_hash(&self) -> impl std::hash::Hash + '_ {
+        self
+    }
+}
+
+impl std::hash::Hash for Operand {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Operand::Value(v) => v.hash(state),
+            Operand::ConstI(n) => n.hash(state),
+            Operand::ConstF(bits) => bits.hash(state),
+            Operand::ConstPtr(p) => p.hash(state),
+            Operand::Undef => {}
+        }
+    }
+}
+
+impl Eq for Operand {}
+
+impl PartialOrd for Operand {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Operand {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        
+        // Compare discriminants first (variant type)
+        let self_disc = std::mem::discriminant(self);
+        let other_disc = std::mem::discriminant(other);
+        
+        // Use a simple approach: compare the variant indices
+        let self_idx = match self {
+            Operand::Value(_) => 0,
+            Operand::ConstI(_) => 1,
+            Operand::ConstF(_) => 2,
+            Operand::ConstPtr(_) => 3,
+            Operand::Undef => 4,
+        };
+        let other_idx = match other {
+            Operand::Value(_) => 0,
+            Operand::ConstI(_) => 1,
+            Operand::ConstF(_) => 2,
+            Operand::ConstPtr(_) => 3,
+            Operand::Undef => 4,
+        };
+        
+        match self_idx.cmp(&other_idx) {
+            Ordering::Equal => {},
+            ord => return ord,
+        }
+        
+        match (self, other) {
+            (Operand::Value(a), Operand::Value(b)) => a.cmp(b),
+            (Operand::ConstI(a), Operand::ConstI(b)) => a.cmp(b),
+            (Operand::ConstF(a), Operand::ConstF(b)) => a.cmp(b),
+            (Operand::ConstPtr(a), Operand::ConstPtr(b)) => a.cmp(b),
+            (Operand::Undef, Operand::Undef) => Ordering::Equal,
+            _ => Ordering::Equal,
+        }
+    }
 }
 
 impl Operand {
@@ -218,17 +345,14 @@ impl Operand {
     }
     
     pub fn as_const_f(&self) -> Option<f64> {
-        match self {
-            Operand::ConstF(n) => Some(*n),
-            _ => None,
-        }
+        self.as_f64()
     }
 }
 
 // ─── Opcodes ────────────────────────────────────────────────────────────────
 
 /// All supported operations in the IR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Opcode {
     // Control flow
     Ret,
@@ -265,6 +389,15 @@ pub enum Opcode {
     Gt,
     Ge,
     FCmp,         // Float comparison
+    Cmp,          // Generic comparison returning comparison result
+    
+    // Set comparison results
+    SetEq,
+    SetNe,
+    SetLt,
+    SetGt,
+    SetLe,
+    SetGe,
     
     // Memory
     Alloca,
@@ -273,6 +406,7 @@ pub enum Opcode {
     GetElementPtr,
     Memcpy,
     Memset,
+    Fence,
     
     // Conversion
     Trunc,
@@ -294,6 +428,7 @@ pub enum Opcode {
     Phi,
     Select,       // Ternary: select(cond, true_val, false_val)
     Copy,
+    Nop,          // No operation
 }
 
 impl Opcode {
@@ -327,7 +462,9 @@ impl Opcode {
             Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem |
             Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr | Opcode::Sar |
             Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FRem => 2,
-            Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge | Opcode::FCmp => 2,
+            Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge | Opcode::FCmp |
+            Opcode::Cmp | Opcode::SetEq | Opcode::SetNe | Opcode::SetLt | Opcode::SetGt |
+            Opcode::SetLe | Opcode::SetGe => 2,
             Opcode::Alloca => 1,
             Opcode::Load => 1,
             Opcode::Store => 2,
@@ -341,6 +478,8 @@ impl Opcode {
             Opcode::Phi => 0, // Variable
             Opcode::Select => 3,
             Opcode::Copy => 1,
+            Opcode::Nop => 0,
+            Opcode::Fence => 0,
         }
     }
 }
@@ -348,7 +487,7 @@ impl Opcode {
 // ─── Instructions ───────────────────────────────────────────────────────────
 
 /// An instruction in SSA form.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Instruction {
     /// The operation to perform.
     pub opcode: Opcode,
@@ -395,7 +534,7 @@ impl Instruction {
 }
 
 /// Source location for debugging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SourceLoc {
     pub file: u32,  // Index into string table
     pub line: u32,
@@ -405,7 +544,7 @@ pub struct SourceLoc {
 // ─── Phi Nodes ──────────────────────────────────────────────────────────────
 
 /// A Phi (Φ) node for SSA value merging at control flow joins.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Phi {
     /// The SSA value produced.
     pub result: Value,
@@ -432,7 +571,7 @@ impl Phi {
 // ─── Basic Blocks ───────────────────────────────────────────────────────────
 
 /// A basic block - a sequence of instructions with a single entry and exit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BasicBlock {
     /// Block label/name.
     pub name: String,
@@ -493,7 +632,7 @@ impl BasicBlock {
 // ─── Functions ──────────────────────────────────────────────────────────────
 
 /// A function in the IR.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Function {
     /// Function name.
     pub name: String,
@@ -535,7 +674,7 @@ impl Function {
 }
 
 /// Function linkage type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Linkage {
     External,
     Internal,
@@ -660,6 +799,31 @@ impl IrGraph {
         self.module.add_function(func)
     }
     
+    /// Get the functions arena
+    pub fn functions(&self) -> &Arena<Function> {
+        &self.module.functions
+    }
+    
+    /// Get mutable access to functions arena
+    pub fn functions_mut(&mut self) -> &mut Arena<Function> {
+        &mut self.module.functions
+    }
+    
+    /// Get the globals arena
+    pub fn globals(&self) -> &Arena<Global> {
+        &self.module.globals
+    }
+    
+    /// Get mutable access to globals arena
+    pub fn globals_mut(&mut self) -> &mut Arena<Global> {
+        &mut self.module.globals
+    }
+    
+    /// Add a global variable
+    pub fn add_global(&mut self, global: Global) -> Idx<Global> {
+        self.module.add_global(global)
+    }
+    
     /// Compute dominators for all blocks in a function.
     pub fn compute_dominators(&mut self, func: Idx<Function>) {
         let function = &self.module.functions[func];
@@ -722,9 +886,14 @@ impl IrGraph {
     pub fn compute_dominance_frontier(&mut self, func: Idx<Function>) {
         let function = &self.module.functions[func];
         
-        for &block in &function.blocks {
-            if self.blocks[block].predecessors.len() >= 2 {
-                for &pred in &self.blocks[block].predecessors {
+        // Collect all blocks and their predecessors first to avoid borrow issues
+        let block_data: Vec<(Idx<BasicBlock>, Vec<Idx<BasicBlock>>)> = function.blocks.iter()
+            .map(|&block| (block, self.blocks[block].predecessors.clone()))
+            .collect();
+        
+        for (block, predecessors) in block_data {
+            if predecessors.len() >= 2 {
+                for pred in predecessors {
                     let mut runner = pred;
                     loop {
                         let runner_dom = self.blocks[runner].dominator;

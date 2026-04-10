@@ -30,6 +30,11 @@ impl ModelState {
     pub fn is_loaded(&self) -> bool {
         self.engine.lock().map(|g| g.is_some()).unwrap_or(false)
     }
+    
+    /// Get the model ID of the currently loaded model
+    pub fn model_id(&self) -> Option<String> {
+        self.engine.lock().ok()?.as_ref().map(|e| e.model_id.clone())
+    }
 
     /// Load a model into the engine.  Emits structured progress events via `progress_cb`.
     pub async fn load(

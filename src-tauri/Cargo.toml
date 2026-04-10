@@ -2,11 +2,11 @@
 name    = "frust-backend"
 version = "0.1.0"
 edition = "2021"
-default-run = "frust-backend"
+default-run = "frust-backend-v2"
 
 # ─── Tauri requires this exact binary name ────────────────────────────────────
 [[bin]]
-name = "frust-backend"
+name = "frust-backend-v2"
 path = "src/main.rs"
 
 # ─── Feature flags for hardware acceleration ─────────────────────────────────
@@ -76,6 +76,7 @@ memmap2  = { version = "0.9", optional = true }
 scraper = "0.25.0"
 ahash = "0.8"
 tauri-plugin-dialog = "2.6.0"
+tauri-plugin-global-shortcut = "2"
 
 # Autopilot Remote Access dependencies
 axum = "0.7"
@@ -94,7 +95,7 @@ uuid = { version = "1.0", features = ["v4"] }  # Unique IDs for knowledge chunks
 
 # CCC JIT Compiler - Platform-specific memory management
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_System_Memory", "Win32_Foundation"] }
+windows = { version = "0.58", features = ["Win32_System_Memory", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation"] }
 winreg = "0.52"
 
 [target.'cfg(unix)'.dependencies]

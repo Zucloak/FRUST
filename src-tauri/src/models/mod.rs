@@ -31,12 +31,14 @@ mod qwen;
 mod gemma;
 mod smollm;
 mod function_gemma;
+mod gated_delta_net;
 
 /// Re-export for convenience
 pub use qwen::QwenModelFamily;
 pub use gemma::GemmaModelFamily;
 pub use smollm::SmolLMModelFamily;
 pub use function_gemma::FunctionGemmaModelFamily;
+pub use gated_delta_net::{GatedDeltaNetModelFamily, GatedDeltaNetConfig, GatedDeltaNetState};
 
 /// Model configuration entry with all metadata needed for loading and inference.
 ///
@@ -179,7 +181,7 @@ mod tests {
     fn test_all_models_have_unique_ids() {
         let models = all_models();
         let mut ids = std::collections::HashSet::new();
-        for model in models {
+        for model in &models {
             assert!(ids.insert(&model.id), "Duplicate model ID: {}", model.id);
         }
     }

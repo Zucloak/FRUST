@@ -65,14 +65,29 @@ impl TokenizerBuilder for QwenTokenizerBuilder {
         // Build special tokens list
         let mut special_tokens_list = Vec::new();
         
-        // Add BOS token
-        if let Some(bos) = tokens.get(bos_token_id as usize) {
-            special_tokens_list.push(AddedToken::from(bos.clone(), true));
+        // Add standard ChatML special tokens for proper prompt parsing
+        for special_str in ["<|im_start|>", "<|im_end|>", "<|endoftext|>"] {
+            // Find if this exact string exists in the vocabulary
+            if let Some(pos) = tokens.iter().position(|t| t == special_str) {
+                // If so, map it to the exact same string but as a special token
+                special_tokens_list.push(AddedToken::from(special_str.to_string(), true));
+            }
         }
         
-        // Add EOS token
+        // Ensure BOS token is included if it's not one of the above
+        if let Some(bos) = tokens.get(bos_token_id as usize) {
+            let bos_str = bos.clone();
+            if !special_tokens_list.iter().any(|t| t.content == bos_str) {
+                special_tokens_list.push(AddedToken::from(bos_str, true));
+            }
+        }
+        
+        // Ensure EOS token is included
         if let Some(eos) = tokens.get(eos_token_id as usize) {
-            special_tokens_list.push(AddedToken::from(eos.clone(), true));
+            let eos_str = eos.clone();
+            if !special_tokens_list.iter().any(|t| t.content == eos_str) {
+                special_tokens_list.push(AddedToken::from(eos_str, true));
+            }
         }
         
         tok.add_special_tokens(&special_tokens_list);

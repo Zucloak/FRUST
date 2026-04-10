@@ -155,7 +155,8 @@ impl CCompiler {
     /// Compile C source code to a shared library.
     pub fn compile_shared(&self, source: &str, name: Option<&str>) -> Result<CompilationResult> {
         let id = self.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = name.unwrap_or(&format!("jit_{}", id));
+        let default_name = format!("jit_{}", id);
+        let name = name.unwrap_or(&default_name);
         
         // Write source to temp file
         let source_path = self.config.temp_dir.join(format!("{}.c", name));
@@ -174,7 +175,8 @@ impl CCompiler {
     /// Compile C source code to an executable.
     pub fn compile_executable(&self, source: &str, name: Option<&str>) -> Result<CompilationResult> {
         let id = self.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = name.unwrap_or(&format!("jit_{}", id));
+        let default_name = format!("jit_{}", id);
+        let name = name.unwrap_or(&default_name);
         
         // Write source to temp file
         let source_path = self.config.temp_dir.join(format!("{}.c", name));

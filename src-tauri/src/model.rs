@@ -301,12 +301,18 @@ pub struct SamplingParams {
     /// Penalty for repeated tokens (1.0 = no penalty, >1.0 = more penalty)
     #[serde(default = "default_repetition_penalty")]
     pub repetition_penalty: f64,
+    /// Additive presence penalty: subtracted from logits of any token that has
+    /// appeared in the generated sequence. 0.0 = no effect, 2.0 = strong penalty.
+    /// Qwen 3.5 officially requires 2.0 for non-thinking mode to prevent loops.
+    #[serde(default = "default_presence_penalty")]
+    pub presence_penalty: f64,
 }
 
 fn default_temperature() -> f64 { 0.7 }
 fn default_top_p() -> f64 { 0.9 }
 fn default_top_k() -> usize { 50 }
 fn default_repetition_penalty() -> f64 { 1.1 }
+fn default_presence_penalty() -> f64 { 0.0 }
 
 impl Default for SamplingParams {
     fn default() -> Self {
@@ -314,7 +320,8 @@ impl Default for SamplingParams {
             temperature: 0.7,
             top_p: 0.9,
             top_k: 50,
-            repetition_penalty: 1.1,  // Slight penalty to prevent loops
+            repetition_penalty: 1.5,  // Stronger penalty needed for small models (0.8B) to prevent loops
+            presence_penalty: 0.2,    // Presence penalty helps break repetition cycles
         }
     }
 }
@@ -345,18 +352,27 @@ pub fn sample_next_token_with_repetition(
     
     // Apply repetition penalty to generated tokens
     // Penalize tokens that have already been generated
-    if params.repetition_penalty > 1.0 && !generated_tokens.is_empty() {
+    if (params.repetition_penalty > 1.0 || params.presence_penalty > 0.0) && !generated_tokens.is_empty() {
         // Use a HashSet to avoid penalizing the same token multiple times
         let seen_tokens: std::collections::HashSet<u32> = generated_tokens.iter().copied().collect();
         for &token in &seen_tokens {
             if (token as usize) < logits_v.len() {
-                let logit = logits_v[token as usize];
-                if logit > 0.0 {
-                    // Positive logits: divide by penalty
-                    logits_v[token as usize] = logit / params.repetition_penalty as f32;
-                } else {
-                    // Negative logits: multiply by penalty (makes more negative)
-                    logits_v[token as usize] = logit * params.repetition_penalty as f32;
+                // Multiplicative repetition penalty (scales the logit)
+                if params.repetition_penalty > 1.0 {
+                    let logit = logits_v[token as usize];
+                    if logit > 0.0 {
+                        // Positive logits: divide by penalty
+                        logits_v[token as usize] = logit / params.repetition_penalty as f32;
+                    } else {
+                        // Negative logits: multiply by penalty (makes more negative)
+                        logits_v[token as usize] = logit * params.repetition_penalty as f32;
+                    }
+                }
+                // Additive presence penalty (subtracts a flat amount)
+                // This is what OpenAI/Qwen calls "presence_penalty" — it discourages
+                // ANY token that has appeared before, regardless of how many times.
+                if params.presence_penalty > 0.0 {
+                    logits_v[token as usize] -= params.presence_penalty as f32;
                 }
             }
         }

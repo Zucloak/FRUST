@@ -29,18 +29,14 @@
 
 pub mod compiler;
 pub mod sandbox;
-pub mod validator;
-pub mod bridge;
 pub mod backend;
 
 pub use compiler::{CCompiler, CompilerConfig, CompilationResult};
 pub use sandbox::{
     InMemorySandbox, SandboxConfig, SandboxError, ExecutionResult,
     ExecutableMemory, JitMemory, SandboxBuilder,
-    execute_raw_code, execute_raw_code_with_arg,
+    execute_raw_code, execute_raw_code_with_arg, GAS_EXHAUSTED_SENTINEL,
 };
-pub use validator::{CodeValidator, ValidationLevel, ValidationError};
-pub use bridge::{CCCBridge, BridgeConfig, ToolRequest, ToolResponse};
 
 // Re-export backend types
 pub use backend::{

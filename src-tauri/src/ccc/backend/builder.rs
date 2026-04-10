@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::ir::*;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 // ─── C AST Types (Input) ─────────────────────────────────────────────────────
 
@@ -141,10 +141,11 @@ pub enum BinOp {
 pub enum UnaryOp {
     Neg, Not, Complement,
     PreInc, PreDec, PostInc, PostDec,
+    AddressOf, Deref,
 }
 
 /// C types (simplified).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CType {
     Void,
     Char,
@@ -153,8 +154,8 @@ pub enum CType {
     Long,
     Float,
     Double,
-    Pointer(CType),
-    Array { elem: CType, size: usize },
+    Pointer(Box<CType>),
+    Array { elem: Box<CType>, size: usize },
 }
 
 impl CType {
@@ -168,9 +169,23 @@ impl CType {
             CType::Float => Type::F32,
             CType::Double => Type::F64,
             CType::Pointer(_) => Type::Ptr,
-            CType::Array { elem, size } => Type::Array {
-                elem: elem.to_ir_type(),
-                size: *size as u32,
+            CType::Array { elem, size } => {
+                // Convert nested type to SimpleType (arrays can't nest for now)
+                let elem_ty = match elem.as_ref() {
+                    CType::Void => SimpleType::Void,
+                    CType::Char => SimpleType::I8,
+                    CType::Short => SimpleType::I16,
+                    CType::Int => SimpleType::I32,
+                    CType::Long => SimpleType::I64,
+                    CType::Float => SimpleType::F32,
+                    CType::Double => SimpleType::F64,
+                    CType::Pointer(_) => SimpleType::Ptr,
+                    CType::Array { .. } => SimpleType::Ptr, // Nested arrays become pointers
+                };
+                Type::Array {
+                    elem_ty,
+                    size: *size as u32,
+                }
             },
         }
     }
@@ -291,14 +306,14 @@ impl SsaBuilder {
         self.current_func = Some(func_idx);
 
         // Create entry block
-        let entry = BasicBlock::new("entry".to_string());
+        let mut entry = BasicBlock::new("entry".to_string());
         entry.is_entry = true;
         let entry_idx = self.graph.alloc_block(entry);
         self.current_block = Some(entry_idx);
         
         // Set entry block
-        self.graph.functions.get_mut(func_idx).entry = Some(entry_idx);
-        self.graph.functions.get_mut(func_idx).blocks.push(entry_idx);
+        self.graph.functions_mut().get_mut(func_idx).entry = Some(entry_idx);
+        self.graph.functions_mut().get_mut(func_idx).blocks.push(entry_idx);
 
         // Clear variable state
         self.var_defs.clear();
@@ -308,7 +323,7 @@ impl SsaBuilder {
 
         // Allocate parameters
         for (i, (ty, name)) in params.iter().enumerate() {
-            let func = self.graph.functions.get_mut(func_idx);
+            let func = self.graph.functions_mut().get_mut(func_idx);
             let val = func.allocate_value(ty.to_ir_type());
             self.var_defs.insert(name.clone(), val);
             self.var_stacks.entry(name.clone()).or_default().push(val);
@@ -487,7 +502,7 @@ impl SsaBuilder {
                 } else {
                     // Use undef or zero
                     let func_idx = self.current_func.unwrap();
-                    let func = self.graph.functions.get_mut(func_idx);
+                    let func = self.graph.functions_mut().get_mut(func_idx);
                     let val = func.allocate_value(ty.to_ir_type());
                     
                     // Initialize to zero
@@ -569,7 +584,7 @@ impl SsaBuilder {
         match expr {
             AstExpr::Int(n) => {
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let val = func.allocate_value(Type::I64);
                 
                 let inst = Instruction::new(
@@ -584,12 +599,12 @@ impl SsaBuilder {
             
             AstExpr::Float(n) => {
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let val = func.allocate_value(Type::F64);
                 
                 let inst = Instruction::new(
                     Opcode::Copy,
-                    vec![Operand::ConstF(*n)],
+                    vec![Operand::from_f64(*n)],
                     Some(val),
                     Type::F64,
                 );
@@ -604,7 +619,7 @@ impl SsaBuilder {
                 }
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let val = func.allocate_value(Type::Ptr);
                 
                 // Store string in module
@@ -653,7 +668,7 @@ impl SsaBuilder {
                         let left_val = self.lower_expr(left)?;
                         
                         let func_idx = self.current_func.unwrap();
-                        let func = self.graph.functions.get_mut(func_idx);
+                        let func = self.graph.functions_mut().get_mut(func_idx);
                         let result = func.allocate_value(left_val.ty);
                         
                         let add = Instruction::new(
@@ -664,13 +679,17 @@ impl SsaBuilder {
                         );
                         self.append_inst(add)?;
                         
-                        return self.write_variable(left, result);
+                        // Get the variable name from left expression
+                        if let AstExpr::Identifier(name) = left.as_ref() {
+                            return self.write_variable(name, result);
+                        }
+                        bail!("AddAssign requires an identifier on the left side")
                     }
                     _ => bail!("Unsupported binary operator: {:?}", op),
                 };
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let result = func.allocate_value(left_val.ty);
                 
                 let inst = Instruction::new(
@@ -690,7 +709,7 @@ impl SsaBuilder {
                 match op {
                     UnaryOp::Neg => {
                         let func_idx = self.current_func.unwrap();
-                        let func = self.graph.functions.get_mut(func_idx);
+                        let func = self.graph.functions_mut().get_mut(func_idx);
                         let result = func.allocate_value(val.ty);
                         
                         let inst = Instruction::new(
@@ -704,7 +723,7 @@ impl SsaBuilder {
                     }
                     UnaryOp::Not => {
                         let func_idx = self.current_func.unwrap();
-                        let func = self.graph.functions.get_mut(func_idx);
+                        let func = self.graph.functions_mut().get_mut(func_idx);
                         let result = func.allocate_value(val.ty);
                         
                         let inst = Instruction::new(
@@ -718,7 +737,7 @@ impl SsaBuilder {
                     }
                     UnaryOp::Complement => {
                         let func_idx = self.current_func.unwrap();
-                        let func = self.graph.functions.get_mut(func_idx);
+                        let func = self.graph.functions_mut().get_mut(func_idx);
                         let result = func.allocate_value(val.ty);
                         
                         let inst = Instruction::new(
@@ -736,7 +755,7 @@ impl SsaBuilder {
                     }
                     UnaryOp::Deref => {
                         let func_idx = self.current_func.unwrap();
-                        let func = self.graph.functions.get_mut(func_idx);
+                        let func = self.graph.functions_mut().get_mut(func_idx);
                         let result = func.allocate_value(Type::I64); // FIXME: proper type
                         
                         let inst = Instruction::new(
@@ -759,7 +778,7 @@ impl SsaBuilder {
                 }
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let result = func.allocate_value(Type::I64); // FIXME: proper return type
                 
                 let call = Instruction::new(
@@ -778,8 +797,12 @@ impl SsaBuilder {
                 let index_val = self.lower_expr(index)?;
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
-                let ptr = func.allocate_value(Type::Ptr);
+                let (ptr, result) = {
+                    let func = self.graph.functions_mut().get_mut(func_idx);
+                    let ptr = func.allocate_value(Type::Ptr);
+                    let result = func.allocate_value(Type::I64); // FIXME: proper type
+                    (ptr, result)
+                };
                 
                 // GEP: get element pointer
                 let gep = Instruction::new(
@@ -791,7 +814,6 @@ impl SsaBuilder {
                 self.append_inst(gep)?;
                 
                 // Load from pointer
-                let result = func.allocate_value(Type::I64); // FIXME: proper type
                 let load = Instruction::new(
                     Opcode::Load,
                     vec![Operand::Value(ptr)],
@@ -812,7 +834,7 @@ impl SsaBuilder {
                 let target_ty = ty.to_ir_type();
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let result = func.allocate_value(target_ty);
                 
                 let opcode = match (val.ty, target_ty) {
@@ -866,7 +888,7 @@ impl SsaBuilder {
                 self.set_current_block(merge_idx);
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let result = func.allocate_value(then_val.ty);
                 
                 let mut phi = Phi::new(result, then_val.ty);
@@ -907,7 +929,7 @@ impl SsaBuilder {
         self.set_current_block(merge_idx);
         
         let func_idx = self.current_func.unwrap();
-        let func = self.graph.functions.get_mut(func_idx);
+        let func = self.graph.functions_mut().get_mut(func_idx);
         let result = func.allocate_value(Type::I1);
         
         let mut phi = Phi::new(result, Type::I1);
@@ -932,7 +954,7 @@ impl SsaBuilder {
                 let index_val = self.lower_expr(index)?;
                 
                 let func_idx = self.current_func.unwrap();
-                let func = self.graph.functions.get_mut(func_idx);
+                let func = self.graph.functions_mut().get_mut(func_idx);
                 let ptr = func.allocate_value(Type::Ptr);
                 
                 let gep = Instruction::new(
@@ -985,7 +1007,7 @@ impl SsaBuilder {
         } else {
             // Block not sealed - create incomplete phi
             let func_idx = self.current_func.unwrap();
-            let func = self.graph.functions.get_mut(func_idx);
+            let func = self.graph.functions_mut().get_mut(func_idx);
             let val = func.allocate_value(Type::I64); // FIXME: proper type
             
             let phi = Phi::new(val, val.ty);
@@ -1043,7 +1065,7 @@ impl SsaBuilder {
         let idx = self.graph.alloc_block(block);
         
         if let Some(func_idx) = self.current_func {
-            self.graph.functions.get_mut(func_idx).blocks.push(idx);
+            self.graph.functions_mut().get_mut(func_idx).blocks.push(idx);
         }
         
         Ok(idx)
@@ -1095,8 +1117,11 @@ impl SsaBuilder {
         // Complete any incomplete phis
         if let Some(incomplete) = self.incomplete_phis.remove(&block) {
             for (name, mut phi) in incomplete {
+                // Collect predecessors first to avoid borrow issues
+                let predecessors: Vec<Idx<BasicBlock>> = self.graph.blocks[block].predecessors.clone();
+                
                 // Add incoming values from predecessors
-                for &pred in &self.graph.blocks[block].predecessors {
+                for pred in predecessors {
                     if let Ok(val) = self.read_variable_recursive(&name, pred) {
                         phi.add_incoming(val, pred);
                     }
@@ -1131,7 +1156,7 @@ mod tests {
 
     #[test]
     fn test_simple_function() {
-        let mut builder = SsaBuilder::new("test");
+        let mut builder = SsaBuilder::new("test".to_string());
         
         let func = AstNode::FunctionDef {
             name: "main".to_string(),
@@ -1147,7 +1172,7 @@ mod tests {
 
     #[test]
     fn test_variable() {
-        let mut builder = SsaBuilder::new("test");
+        let mut builder = SsaBuilder::new("test".to_string());
         
         let func = AstNode::FunctionDef {
             name: "test_var".to_string(),

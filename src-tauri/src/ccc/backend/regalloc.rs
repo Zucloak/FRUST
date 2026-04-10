@@ -69,16 +69,22 @@ impl PhysicalReg {
 
     /// Check if this is a general-purpose register
     pub fn is_general_purpose(&self) -> bool {
-        matches!(self, 
+        matches!(self,
             Self::Rax | Self::Rbx | Self::Rcx | Self::Rdx |
             Self::Rsi | Self::Rdi | Self::Rbp | Self::Rsp |
-            Self::R8..=Self::R15
+            Self::R8 | Self::R9 | Self::R10 | Self::R11 |
+            Self::R12 | Self::R13 | Self::R14 | Self::R15
         )
     }
 
     /// Check if this is an XMM register
     pub fn is_xmm(&self) -> bool {
-        matches!(self, Self::Xmm0..=Self::Xmm15)
+        matches!(self,
+            Self::Xmm0 | Self::Xmm1 | Self::Xmm2 | Self::Xmm3 |
+            Self::Xmm4 | Self::Xmm5 | Self::Xmm6 | Self::Xmm7 |
+            Self::Xmm8 | Self::Xmm9 | Self::Xmm10 | Self::Xmm11 |
+            Self::Xmm12 | Self::Xmm13 | Self::Xmm14 | Self::Xmm15
+        )
     }
 
     /// Get the register name as a string
@@ -279,7 +285,7 @@ impl LinearScanAllocator {
             if let Some(reg) = self.try_allocate_register(&interval) {
                 interval.assigned_reg = Some(reg);
                 interval.is_active = true;
-                vreg_to_preg.insert(interval.vreg, reg);
+                vreg_to_preg.insert(interval.vreg.clone(), reg);
                 active.push(ActiveSlot::Register { interval: interval.clone(), reg });
             } else {
                 // No register available - need to spill
@@ -305,12 +311,12 @@ impl LinearScanAllocator {
         let mut position: Position = 0;
 
         // Iterate through all functions and blocks
-        for func_idx in 0..graph.functions.len() {
-            let func_id = Idx::<super::ir::Function>(func_idx as u32);
-            let func = &graph.functions[func_idx];
+        for func_idx in 0..graph.functions().len() {
+            let func_id = Idx::<super::ir::Function>::new(func_idx as u32);
+            let func = &graph.functions()[func_id];
 
-            for block_idx in &func.blocks {
-                let block = &graph.blocks[block_idx.idx() as usize];
+            for &block_idx in &func.blocks {
+                let block = &graph.blocks[block_idx];
 
                 // Process phi nodes
                 for phi in &block.phis {
@@ -326,9 +332,8 @@ impl LinearScanAllocator {
                 }
 
                 // Process instructions
-                for instr_idx in 0..block.instructions.len() {
-                    let instr_id = Idx::<Instruction>(block.instructions[instr_idx].idx() as usize);
-                    let instr = &graph.instructions[instr_id.idx() as usize];
+                for &instr_id in &block.instructions {
+                    let instr = &graph.instructions[instr_id];
                     position += 1;
 
                     // Process operands (uses)
@@ -364,27 +369,31 @@ impl LinearScanAllocator {
 
     /// Expire intervals that are no longer active
     fn expire_old_intervals(
-        &self,
+        &mut self,
         active: &mut Vec<ActiveSlot>,
         current_pos: Position,
-        vreg_to_preg: &mut HashMap<Value, PhysicalReg>,
+        _vreg_to_preg: &mut HashMap<Value, PhysicalReg>,
     ) {
-        active.retain(|slot| {
+        // Collect indices to remove first to avoid borrow issues
+        let mut to_remove = Vec::new();
+        for (i, slot) in active.iter().enumerate() {
             match slot {
                 ActiveSlot::Register { interval, .. } => {
                     if interval.end < current_pos {
-                        // Interval has expired - free its register
-                        interval.is_active = false;
-                        false // Remove from active
-                    } else {
-                        true // Keep in active
+                        to_remove.push(i);
                     }
                 }
                 ActiveSlot::Spilled { interval } => {
-                    interval.end >= current_pos
+                    if interval.end < current_pos {
+                        to_remove.push(i);
+                    }
                 }
             }
-        });
+        }
+        // Remove in reverse order to maintain indices
+        for i in to_remove.into_iter().rev() {
+            active.remove(i);
+        }
     }
 
     /// Try to allocate a register for an interval
@@ -436,21 +445,21 @@ impl LinearScanAllocator {
             Some((idx, _)) => {
                 // Evict the best candidate
                 let evicted = active.remove(idx);
-                if let ActiveSlot::Register { mut interval: evicted_interval, reg } = evicted {
+                if let ActiveSlot::Register { interval: mut evicted_interval, reg } = evicted {
                     // Spill the evicted interval
                     let spill_slot = self.allocate_spill_slot(&evicted_interval.ty);
                     evicted_interval.spill_slot = Some(spill_slot);
                     evicted_interval.assigned_reg = None;
-                    spill_slots.insert(evicted_interval.vreg, spill_slot);
+                    spill_slots.insert(evicted_interval.vreg.clone(), spill_slot);
                     vreg_to_preg.remove(&evicted_interval.vreg);
 
                     // Assign the freed register to the new interval
                     interval.assigned_reg = Some(reg);
                     interval.is_active = true;
-                    vreg_to_preg.insert(interval.vreg, reg);
-                    active.push(ActiveSlot::Register { 
-                        interval: interval.clone(), 
-                        reg 
+                    vreg_to_preg.insert(interval.vreg.clone(), reg);
+                    active.push(ActiveSlot::Register {
+                        interval: interval.clone(),
+                        reg
                     });
 
                     // Put the evicted interval back as spilled
@@ -550,23 +559,23 @@ impl GraphColoringAllocator {
     /// Simplify the graph by removing nodes with degree < k
     fn simplify(&self) -> Option<VecDeque<Value>> {
         let mut stack = VecDeque::new();
-        let mut degree: BTreeMap<Value, usize> = self.interference
+        let degree: BTreeMap<Value, usize> = self.interference
             .iter()
-            .map(|(v, neighbors)| (*v, neighbors.len()))
+            .map(|(v, neighbors)| (v.clone(), neighbors.len()))
             .collect();
 
         let mut changed = true;
         while changed {
             changed = false;
-            for (&v, &deg) in &degree {
+            for (v, deg) in &degree {
                 let k = if self.is_float_value(v) {
                     self.num_xmm_regs
                 } else {
                     self.num_gp_regs
                 };
 
-                if deg < k && !stack.contains(&v) {
-                    stack.push_back(v);
+                if *deg < k && !stack.contains(v) {
+                    stack.push_back(v.clone());
                     changed = true;
                     break;
                 }
@@ -581,7 +590,7 @@ impl GraphColoringAllocator {
     }
 
     /// Check if a value is floating-point (placeholder)
-    fn is_float_value(&self, _v: Value) -> bool {
+    fn is_float_value(&self, _v: &Value) -> bool {
         // Would need to look up the type from the graph
         false
     }
@@ -626,13 +635,13 @@ impl SpillCodeGenerator {
 
         // Group slots by their slot number
         let mut slot_to_value: HashMap<u32, Value> = HashMap::new();
-        for (&v, &slot) in spill_slots {
-            slot_to_value.insert(slot, v);
+        for (v, &slot) in spill_slots {
+            slot_to_value.insert(slot, v.clone());
         }
 
         // Assign offsets (8-byte aligned)
-        for (&slot, &v) in &slot_to_value {
-            let ty = types.get(&v).unwrap_or(&Type::I64);
+        for (&slot, v) in &slot_to_value {
+            let ty = types.get(v).unwrap_or(&Type::I64);
             let size = ty.size_bytes() as i32;
             let aligned_size = (size + 7) & !7; // 8-byte align
 
@@ -689,9 +698,9 @@ mod tests {
 
     #[test]
     fn test_live_interval_overlap() {
-        let a = LiveInterval::new(Value { func: Idx(0), num: 0, ty: Type::I64 }, 0, 10, Type::I64);
-        let b = LiveInterval::new(Value { func: Idx(0), num: 1, ty: Type::I64 }, 5, 15, Type::I64);
-        let c = LiveInterval::new(Value { func: Idx(0), num: 2, ty: Type::I64 }, 20, 30, Type::I64);
+        let a = LiveInterval::new(Value { func: Idx::new(0), num: 0, ty: Type::I64 }, 0, 10, Type::I64);
+        let b = LiveInterval::new(Value { func: Idx::new(0), num: 1, ty: Type::I64 }, 5, 15, Type::I64);
+        let c = LiveInterval::new(Value { func: Idx::new(0), num: 2, ty: Type::I64 }, 20, 30, Type::I64);
 
         assert!(a.overlaps(&b));
         assert!(!a.overlaps(&c));
@@ -700,7 +709,7 @@ mod tests {
 
     #[test]
     fn test_live_interval_covers() {
-        let interval = LiveInterval::new(Value { func: Idx(0), num: 0, ty: Type::I64 }, 5, 10, Type::I64);
+        let interval = LiveInterval::new(Value { func: Idx::new(0), num: 0, ty: Type::I64 }, 5, 10, Type::I64);
 
         assert!(!interval.covers(4));
         assert!(interval.covers(5));
@@ -714,12 +723,12 @@ mod tests {
         let mut gen = SpillCodeGenerator::new();
         
         let mut spill_slots = HashMap::new();
-        spill_slots.insert(Value { func: Idx(0), num: 0, ty: Type::I64 }, 0);
-        spill_slots.insert(Value { func: Idx(0), num: 1, ty: Type::I64 }, 1);
+        spill_slots.insert(Value { func: Idx::new(0), num: 0, ty: Type::I64 }, 0);
+        spill_slots.insert(Value { func: Idx::new(0), num: 1, ty: Type::I64 }, 1);
 
         let mut types = HashMap::new();
-        types.insert(Value { func: Idx(0), num: 0, ty: Type::I64 }, Type::I64);
-        types.insert(Value { func: Idx(0), num: 1, ty: Type::I64 }, Type::F64);
+        types.insert(Value { func: Idx::new(0), num: 0, ty: Type::I64 }, Type::I64);
+        types.insert(Value { func: Idx::new(0), num: 1, ty: Type::I64 }, Type::F64);
 
         gen.assign_offsets(&spill_slots, &types);
 

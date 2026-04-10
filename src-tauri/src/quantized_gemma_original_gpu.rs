@@ -1,7 +1,10 @@
 //! # Quantized Original Gemma Model with GPU KV Cache Support
 //!
-//! A specialized implementation for original Gemma models (Gemma 1.x, Gemma 2.x, FunctionGemma)
+//! A specialized implementation for original Gemma models (Gemma 1.x, Gemma 2.x)
 //! with GPU KV cache support. This is separate from Gemma 3 which has different architecture.
+//!
+//! NOTE: FunctionGemma is a Gemma 3 variant and uses the gemma3_gguf implementation,
+//! NOT this implementation. See inference.rs for the detection logic.
 //!
 //! ## Key Differences from Gemma 3:
 //! - No sliding window attention

@@ -8,7 +8,7 @@
     "devUrl": "http://localhost:1420",
     "frontendDist": "../frontend/dist"
   },
-  "mainBinaryName": "frust-backend",
+  "mainBinaryName": "frust-backend-v2",
   "app": {
     "withGlobalTauri": true,
     "windows": [

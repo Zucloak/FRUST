@@ -33,6 +33,7 @@ use crate::model::{sample_next_token_with_repetition, SamplingParams};
 use candle_transformers::models::quantized_qwen2 as qwen2_gguf;
 use candle_transformers::models::quantized_qwen3 as qwen3_gguf;
 use candle_transformers::models::quantized_gemma3 as gemma3_gguf;
+use crate::qwen35_gguf;
 use crate::kv_cache::SparsityConfig;
 use crate::dms_cache::{DmsConfig, DmsKVCache, DmsStats};
 // Tokenizer builders are used via fully qualified paths in the tokenizer building section
@@ -125,6 +126,10 @@ pub enum StreamEvent {
     Status { text: String },
     /// New 5W1H context to cache locally in IndexedDB for warm-start
     AgenticContextUpdate { query: String, context: String },
+    /// The LLM requested a tool call (shown in UI)
+    ToolCall { tool_name: String, arguments: String },
+    /// A tool call completed (show result in UI)
+    ToolResult { tool_name: String, success: bool, result: String },
 }
 
 // ─── ModelHandle ─────────────────────────────────────────────────────────────
@@ -134,6 +139,7 @@ pub enum StreamEvent {
 pub enum QwenModel {
     Qwen25(qwen2_gguf::ModelWeights),
     Qwen3(qwen3_gguf::ModelWeights),
+    Qwen35(qwen35_gguf::ModelWeights),
     Gemma3(gemma3_gguf::ModelWeights),
     #[cfg(feature = "wgpu")]
     Qwen25Gpu(quantized_model_gpu::ModelWeights),
@@ -149,6 +155,7 @@ impl QwenModel {
         match self {
             QwenModel::Qwen25(m) => m.forward(input, pos),
             QwenModel::Qwen3(m) => m.forward(input, pos),
+            QwenModel::Qwen35(m) => m.forward(input, pos),
             QwenModel::Gemma3(m) => m.forward(input, pos),
             #[cfg(feature = "wgpu")]
             QwenModel::Qwen25Gpu(m) => m.forward(input, pos),
@@ -163,7 +170,7 @@ impl QwenModel {
     #[cfg(feature = "wgpu")]
     pub fn destroy_gpu_cache(&mut self) {
         match self {
-            QwenModel::Qwen25(_) | QwenModel::Qwen3(_) | QwenModel::Gemma3(_) => {},
+            QwenModel::Qwen25(_) | QwenModel::Qwen3(_) | QwenModel::Qwen35(_) | QwenModel::Gemma3(_) => {},
             QwenModel::Qwen25Gpu(m) => m.destroy_gpu_cache(),
             QwenModel::Gemma3Gpu(m) => m.destroy_gpu_cache(),
             QwenModel::GemmaOriginalGpu(m) => m.destroy_gpu_cache(),
@@ -175,6 +182,7 @@ impl QwenModel {
         match self {
             QwenModel::Qwen25(m) => { let _ = m; /* Candle handles this internally */ }
             QwenModel::Qwen3(m) => { let _ = m; /* Candle handles this internally */ }
+            QwenModel::Qwen35(m) => m.clear_kv_cache(),
             QwenModel::Gemma3(m) => { let _ = m; /* Candle handles this internally */ }
             #[cfg(feature = "wgpu")]
             QwenModel::Qwen25Gpu(m) => m.clear_kv_cache(),
@@ -183,6 +191,23 @@ impl QwenModel {
             #[cfg(feature = "wgpu")]
             QwenModel::GemmaOriginalGpu(m) => m.clear_kv_cache(),
         }
+    }
+    
+    /// Clear KV cache but preserve recurrent state for linear attention layers.
+    /// This is used for Qwen 3.5 hybrid models where the recurrent state encodes
+    /// conversation history and should be preserved between turns.
+    pub fn clear_kv_cache_preserve_recurrent(&mut self) {
+        match self {
+            QwenModel::Qwen35(m) => m.clear_kv_cache_preserve_recurrent(),
+            // For other models, fall back to regular clear
+            _ => self.clear_kv_cache(),
+        }
+    }
+    
+    /// Check if this model uses hybrid attention (linear + full).
+    /// Used to determine whether to preserve recurrent state.
+    pub fn is_hybrid_attention(&self) -> bool {
+        matches!(self, QwenModel::Qwen35(_))
     }
     
     /// Check if using GPU KV cache.
@@ -216,12 +241,15 @@ pub struct ModelHandle {
     pub gpu_kv_cache: Option<GpuKvCache>,
     /// Raw token vocabulary for direct token string lookup (preserves space markers)
     pub token_vocab: Vec<String>,
+    /// Model ID string (e.g., "functiongemma-270m-q4") for detecting model capabilities
+    pub model_id: String,
 }
 
 // ─── Generation Request ───────────────────────────────────────────────────────
 
 /// Parameters for a single generation request, sent from the Tauri command.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GenerateRequest {
     pub prompt:          String,
     pub max_new_tokens:  usize,
@@ -245,6 +273,16 @@ pub struct GenerateRequest {
     /// Whether to use custom sampling params (true) or model defaults (false)
     #[serde(default)]
     pub use_custom_sampling: bool,
+    /// When true, enable OS-level tool calling (autopilot/agentic mode)
+    #[serde(default)]
+    pub agentic_mode: bool,
+    /// Optional prefix to pre-fill the assistant's response (for small models)
+    /// This is appended after the model turn marker WITHOUT an end marker
+    #[serde(default)]
+    pub response_prefix: Option<String>,
+    /// Optional stop sequences - when any of these strings appear in the output, stop generation
+    #[serde(default)]
+    pub stop_sequences: Vec<String>,
 }
 
 fn default_thinking_enabled() -> bool { true }
@@ -262,6 +300,9 @@ impl Default for GenerateRequest {
             agentic_search_results: None,
             cached_5w1h: None,
             use_custom_sampling: false,
+            agentic_mode: false,
+            response_prefix: None,
+            stop_sequences: Vec::new(),
         }
     }
 }
@@ -278,6 +319,9 @@ pub struct InferenceEngine {
     pub model_id: String,
     /// Model-specific default sampling parameters (from model config)
     default_sampling: Option<SamplingParams>,
+    /// For hybrid attention models (Qwen 3.5): tracks tokens already processed in recurrent state.
+    /// This allows us to only process NEW tokens during multi-turn conversations.
+    recurrent_tokens_processed: usize,
 }
 
 impl InferenceEngine {
@@ -317,10 +361,12 @@ impl InferenceEngine {
                 #[cfg(feature = "wgpu")]
                 gpu_kv_cache: handle.gpu_kv_cache,
                 token_vocab: handle.token_vocab,
+                model_id: model_id.to_string(),
             },
             seqlen_offset: 0,
             model_id,
             default_sampling,
+            recurrent_tokens_processed: 0,
         }
     }
 
@@ -336,6 +382,8 @@ impl InferenceEngine {
             gpu_cache.reset();
         }
         self.seqlen_offset = 0;
+        // Reset recurrent state tracking for hybrid attention models
+        self.recurrent_tokens_processed = 0;
     }
 
     /// Get the current sequence length offset (number of tokens in KV cache).
@@ -359,47 +407,166 @@ impl InferenceEngine {
         // Apply sampling based on use_custom_sampling flag:
         // - If use_custom_sampling is true: use the request's sampling params (user override)
         // - If use_custom_sampling is false: use model-specific defaults if available
-        let sampling = if req.use_custom_sampling {
+        // - SAFE MODE: For sub-1B models (hybrid attention), apply aggressive anti-repetition params
+        let is_hybrid_for_sampling = self.handle.model.is_hybrid_attention();
+        
+        // DIAGNOSTIC: Log the hybrid attention detection result
+        tracing::info!("[DIAG] is_hybrid_attention() = {}, model_id = {}", is_hybrid_for_sampling, self.handle.model_id);
+        
+        let mut sampling = if req.use_custom_sampling {
             tracing::info!(
-                "[SAMPLING] Using custom params: temp={}, top_p={}, top_k={}, rep_penalty={}",
-                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty
+                "[SAMPLING] Using custom params: temp={}, top_p={}, top_k={}, rep_penalty={}, presence_penalty={}",
+                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty, req.sampling.presence_penalty
             );
             req.sampling.clone()
         } else if let Some(ref default) = self.default_sampling {
             tracing::info!(
-                "[SAMPLING] Using model defaults: temp={}, top_p={}, top_k={}, rep_penalty={}",
-                default.temperature, default.top_p, default.top_k, default.repetition_penalty
+                "[SAMPLING] Using model defaults: temp={}, top_p={}, top_k={}, rep_penalty={}, presence_penalty={}",
+                default.temperature, default.top_p, default.top_k, default.repetition_penalty, default.presence_penalty
             );
             default.clone()
         } else {
             tracing::info!(
-                "[SAMPLING] Using global defaults: temp={}, top_p={}, top_k={}, rep_penalty={}",
-                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty
+                "[SAMPLING] Using global defaults: temp={}, top_p={}, top_k={}, rep_penalty={}, presence_penalty={}",
+                req.sampling.temperature, req.sampling.top_p, req.sampling.top_k, req.sampling.repetition_penalty, req.sampling.presence_penalty
             );
             req.sampling.clone()
         };
+        
+        // ── SAFE MODE SAMPLING for Sub-1B Models ───────────────────────────────────────────
+        // Qwen 3.5 0.8B suffers from severe repetition loops in multi-turn.
+        // Apply aggressive anti-repetition parameters to break the loop.
+        if is_hybrid_for_sampling {
+            // Override sampling params for sub-1B models
+            sampling.temperature = 0.5;           // Lower temperature for more focused output
+            sampling.top_p = 0.85;                // Slightly lower top_p
+            sampling.top_k = 40;                  // Limit vocabulary choices
+            sampling.repetition_penalty = 2.0;   // STRONG repetition penalty (default is 1.0)
+            sampling.presence_penalty = 0.5;     // Additional penalty for repeated tokens
+            
+            tracing::info!(
+                "[SAFE MODE SAMPLING] Sub-1B model: temp={}, top_p={}, top_k={}, rep_penalty={}, presence_penalty={}",
+                sampling.temperature, sampling.top_p, sampling.top_k, sampling.repetition_penalty, sampling.presence_penalty
+            );
+        }
         
         // Log sparsity config for debugging
         tracing::info!("[SPARSITY] enabled={}, eviction_ratio={}, prune_interval={}",
             req.sparsity.enabled, req.sparsity.eviction_ratio, req.sparsity.prune_interval);
 
-        // GGUF quantized model: always reset KV cache before each generation.
+        // GGUF quantized model: reset KV cache before each generation.
         // The quantized attention mask is [seq_len, seq_len] and can't broadcast
         // to [batch, heads, seq_len, cached+seq_len] for incremental prefill.
         // Since the full conversation history is already embedded in the prompt,
         // no context is lost by rebuilding from scratch each turn.
+        //
+        // EXCEPTION: For hybrid attention models (Qwen 3.5), we preserve the
+        // recurrent state for linear attention layers, as it encodes the
+        // conversation history.
         if let Some(ref mut dms) = self.handle.dms_cache {
             dms.reset();
         }
-        // CRITICAL: Clear the model's internal KV cache (for GPU model, this is
-        // stored inside ModelWeights). Without this, the KV cache retains tokens
-        // from previous generations, causing mask shape mismatch errors.
-        self.handle.model.clear_kv_cache();
-        self.seqlen_offset = 0;
-        tracing::info!("[CONTEXT] Rebuilding context from full history ({} turns)", req.history.len());
+        // CRITICAL: Clear the model's internal KV cache.
+        // For Qwen 3.5 hybrid attention models:
+        // - Full attention layers use KV cache that needs to see FULL context
+        // - Linear attention layers use recurrent state that encodes conversation history
+        //
+        // For Qwen 3.5 multi-turn:
+        // - Clear KV cache for full attention (they need full context with proper positions)
+        // - Preserve recurrent state for linear attention (it encodes conversation history)
+        // - Process ALL tokens (not just "new" ones) with offset=0
+        //
+        // This approach:
+        // 1. Full attention layers get fresh KV cache with correct RoPE positions
+        // 2. Linear attention layers continue from preserved recurrent state
+        // 3. No shape mismatch because KV cache starts empty
+        
+        // DIAGNOSTIC: Log history details
+        tracing::info!("[DIAG] Request history length: {}", req.history.len());
+        for (i, (role, content)) in req.history.iter().enumerate() {
+            tracing::info!("[DIAG] History[{}]: role={}, content_len={}, preview={:?}",
+                i, role, content.len(), &content.chars().take(50).collect::<String>());
+        }
+        
+        // ── Qwen 3.5 State Management (Fix 17: Incremental Processing) ─────────────────────
+        // HYBRID ATTENTION ARCHITECTURE:
+        // - Full attention layers: Use KV cache with RoPE positional encoding
+        // - Linear attention layers: Use recurrent state (conversation "memory")
+        //
+        // KEY INSIGHT: The recurrent state encodes conversation history incrementally.
+        // If we clear it and feed full history, the model sees the conversation fresh.
+        // If we preserve it and feed full history, the model sees content TWICE.
+        //
+        // SOLUTION: Incremental processing for multi-turn:
+        // 1. Preserve recurrent state (linear attention memory)
+        // 2. Clear KV cache (full attention needs fresh positions)
+        // 3. Feed ONLY new tokens (not full history)
+        //
+        // This matches how hybrid attention models are designed to work.
+        //
+        let is_multi_turn = req.history.len() > 0;
+        let is_hybrid = self.handle.model.is_hybrid_attention();
+        
+        tracing::info!("[FIX23] Generation request (history_len={}, is_hybrid={}, is_multi_turn={})",
+            req.history.len(), is_hybrid, is_multi_turn);
+        
+        // State management depends on whether this is first turn or multi-turn
+        if is_hybrid {
+            // FIX 23: Always clear ALL state for Qwen 3.5
+            // The recurrent state from linear attention layers encodes the conversation
+            // history, but when we re-prefill the entire history, we get duplicated context.
+            // Solution: Clear all state and start fresh for each turn.
+            tracing::info!("[FIX23] Qwen 3.5: clearing ALL state (is_multi_turn={})", is_multi_turn);
+            self.handle.model.clear_kv_cache();
+            self.recurrent_tokens_processed = 0;
+            self.seqlen_offset = 0;
+            
+            // Verify the state was cleared
+            tracing::info!("[FIX23] After clear_kv_cache: seqlen_offset={}", self.seqlen_offset);
+        } else {
+            // Non-hybrid models: always clear all state
+            self.handle.model.clear_kv_cache();
+            self.seqlen_offset = 0;
+        }
+        
+        tracing::info!("[FIX23] State management complete, seqlen_offset={}", self.seqlen_offset);
+
+        // ── Safe Mode for Sub-1B Models ─────────────────────────────────────────────────
+        // Small models (< 1B parameters) suffer from attention dilution in multi-turn.
+        // We limit history and apply stronger EOS suppression to prevent hallucination.
+        // See: docs/SLM_MULTI_TURN_ACTION_PLAN.md for the mathematical explanation.
+        //
+        // Detection: Qwen 3.5 0.8B uses hybrid attention (is_hybrid=true), which is our proxy
+        // for detecting small models that need safe mode. Larger models don't use hybrid attention.
+        const MAX_HISTORY_TURNS_SUB_1B: usize = 2;  // Only keep last 2 turns
+        let safe_mode = is_hybrid;  // Hybrid attention = Qwen 3.5 0.8B = sub-1B model
+        
+        // Limit history for sub-1B models to prevent attention dilution
+        let limited_history: Vec<(String, String)>;
+        let effective_history = if safe_mode && is_multi_turn && req.history.len() > MAX_HISTORY_TURNS_SUB_1B * 2 {
+            let max_entries = MAX_HISTORY_TURNS_SUB_1B * 2;
+            limited_history = req.history[req.history.len() - max_entries..].to_vec();
+            tracing::info!(
+                "[SAFE MODE] Sub-1B model detected (hybrid attention): limiting history from {} to {} turns",
+                req.history.len() / 2,
+                MAX_HISTORY_TURNS_SUB_1B
+            );
+            &limited_history
+        } else {
+            &req.history
+        };
 
         let mut extracted_search_context = String::new();
         let eos_token_id: u32 = self.handle.eos_token_id;
+        
+        // Diagnostic: Log EOS token and stop tokens for debugging multi-turn issues
+        {
+            let eos_text = self.handle.token_vocab.get(eos_token_id as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("<unk:{}>" , eos_token_id));
+            tracing::info!("[EOS DIAG] eos_token_id={}, eos_text=\"{}\", stop_token_ids={:?}",
+                eos_token_id, eos_text, self.handle.stop_token_ids);
+        }
 
         // ── Direct RAG Injection (No Extraction Pass) ─────────────────────────────
         // The search results now contain REAL page content (fetched by enrich_results),
@@ -474,12 +641,39 @@ impl InferenceEngine {
         // Clean any stray think-tag-like text from the extracted context
         let clean_context = sanitize_output_text(&extracted_search_context);
 
+        // For Gemma models (including FunctionGemma), use a simpler format without XML-like tags
+        // Small models like FunctionGemma 270M get confused by <search_context> tags
         let search_context_block = if !clean_context.trim().is_empty() {
-            format!(
-                "\n\n<search_context>\n{}\n</search_context>\n\
-                Answer the user's question using the search context above. Cite sources by [number] when relevant.",
-                clean_context.trim()
-            )
+            match self.handle.template {
+                PromptTemplate::Gemma => {
+                    // For 270M models: just the raw facts, no instructions
+                    // The model can't handle complex nested instructions
+                    let max_context_chars = 300; // Very short for 270M models
+                    let truncated = if clean_context.len() > max_context_chars {
+                        &clean_context[..max_context_chars]
+                    } else {
+                        clean_context.trim()
+                    };
+                    // Remove any bracket-like characters that might confuse the small model
+                    let cleaned = truncated
+                        .replace('[', "")
+                        .replace(']', "")
+                        .replace('—', "-")
+                        .replace("–", "-")
+                        .replace("(", "")
+                        .replace(")", "");
+                    // Just the facts - let the model use them to answer the question
+                    cleaned.trim().to_string()
+                }
+                PromptTemplate::ChatML => {
+                    // ChatML models (Qwen, etc.) handle XML tags better
+                    format!(
+                        "\n\n<search_context>\n{}\n</search_context>\n\
+                        Answer the user's question using the search context above. Cite sources by [number] when relevant.",
+                        clean_context.trim()
+                    )
+                }
+            }
         } else {
             String::new()
         };
@@ -490,36 +684,126 @@ impl InferenceEngine {
         
         match self.handle.template {
             PromptTemplate::ChatML => {
-                // Qwen/ChatML format
-                let system_prompt = format!(
-                    "<|im_start|>system\nYou are FRUST, a helpful and friendly AI assistant. \
-                    Answer directly without any preamble or labels like 'Final Answer:'. \
-                    Your name is FRUST.{}<|im_end|>\n",
-                    search_context_block
-                );
-                chat_prompt.push_str(&system_prompt);
-
-                // Add conversation history
-                for (role, content) in &req.history {
-                    match role.as_str() {
-                        "user" => {
-                            chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", content));
-                        }
-                        "assistant" => {
-                            // Strip ALL think/search_context tags from history to keep context clean
-                            let clean = strip_think_tags(content);
-                            let clean = strip_search_context_tags(&clean);
-                            chat_prompt.push_str(&format!("<|im_start|>assistant\n{}<|im_end|>\n", clean));
-                        }
-                        _ => {} // Skip unknown roles
+                // Check if this is a Qwen 3.5 model (hybrid attention)
+                // Qwen 3.5 requires a simpler prompt format without system prompt
+                let is_qwen35 = self.handle.model.is_hybrid_attention();
+                
+                if is_qwen35 {
+                    // ── Qwen 3.5 Prompt Building (Fix 19: Truncated History) ───────────
+                    // FIX 19: For hybrid attention models, we clear all state on multi-turn
+                    // and rebuild with truncated history. This is simpler and more reliable.
+                    //
+                    // - First turn: Full prompt (system + user + assistant prefix)
+                    // - Multi-turn: Truncated history (last 1-2 turns) + new message
+                    
+                    // System prompt (always included)
+                    chat_prompt.push_str("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+                    
+                    tracing::info!("[FIX19] is_multi_turn={}, effective_history.len()={}", is_multi_turn, effective_history.len());
+                    for (i, (role, content)) in effective_history.iter().enumerate() {
+                        tracing::info!("[FIX19] history[{}]: role={}, content_len={}", i, role, content.len());
                     }
+                    
+                    if is_multi_turn {
+                        // ── Multi-turn: Truncated history ─────────────────────────────
+                        // Feed last 1-2 turns of conversation history
+                        tracing::info!("[FIX19] Qwen 3.5 multi-turn: building truncated history prompt");
+                        
+                        // Get last 2 turns (4 history entries: user, assistant, user, assistant)
+                        let max_history_entries = 4; // 2 turns
+                        let history_start = if effective_history.len() > max_history_entries {
+                            effective_history.len() - max_history_entries
+                        } else {
+                            0
+                        };
+                        
+                        // Add truncated history
+                        for (role, content) in effective_history.iter().skip(history_start) {
+                            match role.as_str() {
+                                "user" => {
+                                    chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", content));
+                                }
+                                "assistant" => {
+                                    let clean = strip_think_tags(content);
+                                    let clean = strip_search_context_tags(&clean);
+                                    let clean = clean.replace('\u{FFFD}', "");
+                                    let clean = clean.replace("<|im_end|>", "").trim().to_string();
+                                    // FIX 22: Restore proper ChatML format for history
+                                    // Each complete message must end with <|im_end|>\n
+                                    // The model was echoing history because the prompt was malformed
+                                    // (missing <|im_end|> between messages)
+                                    chat_prompt.push_str(&format!("<|im_start|>assistant\n{}<|im_end|>\n", clean));
+                                }
+                                _ => {}
+                            }
+                        }
+                        
+                        // Add current user message
+                        chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", req.prompt));
+                        
+                        // Assistant prefix
+                        chat_prompt.push_str("<|im_start|>assistant\n");
+                        
+                        tracing::info!("[FIX19] Truncated history prompt built with {} history entries",
+                            effective_history.len().saturating_sub(history_start));
+                    } else {
+                        // ── First turn: Just the current message ───────────────────────────────────────
+                        tracing::info!("[FIX19] Qwen 3.5 first turn: building fresh prompt");
+                        
+                        // User message
+                        chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", req.prompt));
+                        
+                        // Assistant prefix
+                        chat_prompt.push_str("<|im_start|>assistant\n");
+                    }
+                } else {
+                    // Standard Qwen 2.5 / ChatML format with system prompt
+                    // Extract any system instructions from history
+                    let mut additional_system = String::new();
+                    for (role, content) in &req.history {
+                        if role == "system" {
+                            additional_system.push_str("\n");
+                            additional_system.push_str(content);
+                        }
+                    }
+
+                    // Qwen/ChatML format
+                    let system_prompt = format!(
+                        "<|im_start|>system\nYou are FRUST, a helpful and friendly AI assistant. \
+                        Answer directly without any preamble or labels like 'Final Answer:'. \
+                        Your name is FRUST.{}{}<|im_end|>\n",
+                        search_context_block,
+                        additional_system
+                    );
+                    chat_prompt.push_str(&system_prompt);
+
+                    // Add conversation history
+                    for (role, content) in &req.history {
+                        match role.as_str() {
+                            "user" => {
+                                chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", content));
+                            }
+                            "assistant" => {
+                                // Strip think/search_context tags from history
+                                let clean = strip_think_tags(content);
+                                let clean = strip_search_context_tags(&clean);
+                                // Remove replacement characters (corrupted UTF-8)
+                                let clean = clean.replace('\u{FFFD}', "");
+                                // Strip premature <|im_end|> tokens from the content
+                                let clean = clean.replace("<|im_end|>", "");
+                                // Standard ChatML: include <|im_end|> after assistant response
+                                chat_prompt.push_str(&format!("<|im_start|>assistant\n{}<|im_end|>\n", clean.trim()));
+                            }
+                            _ => {} // Skip unknown roles
+                        }
+                    }
+
+                    // Add current user message
+                    chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", req.prompt));
+
+                    // Assistant prefix — direct response
+                    chat_prompt.push_str("<|im_start|>assistant\n");
                 }
-
-                // Add current user message
-                chat_prompt.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", req.prompt));
-
-                // Assistant prefix — direct response
-                chat_prompt.push_str("<|im_start|>assistant\n");
             }
             PromptTemplate::Gemma => {
                 // Gemma 3 format: <bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n
@@ -527,10 +811,22 @@ impl InferenceEngine {
                 // System instructions MUST be prepended to the first user turn.
                 chat_prompt.push_str("<bos>");
                 
-                let system_prefix = if search_context_block.is_empty() {
-                    "You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\n"
+                // Extract any system instructions from history
+                let mut additional_system = String::new();
+                for (role, content) in &req.history {
+                    if role == "system" {
+                        additional_system.push_str("\n");
+                        additional_system.push_str(content);
+                    }
+                }
+
+                let system_prefix = if search_context_block.is_empty() && additional_system.trim().is_empty() {
+                    "You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\n".to_string()
                 } else {
-                    &format!("You are FRUST, a helpful and friendly AI assistant. Answer directly without any preamble. Your name is FRUST.\n\nContext:\n{}\n\n", search_context_block)
+                    // For 270M models: put context BEFORE the question
+                    // Format: "Context: [facts]\n\nQuestion: [user query]\n\nAnswer: "
+                    // This matches QA training data format
+                    format!("Context: {}\n\n", search_context_block)
                 };
 
                 let mut is_first_user_turn = true;
@@ -563,37 +859,67 @@ impl InferenceEngine {
                 if is_first_user_turn {
                     chat_prompt.push_str(&system_prefix);
                 }
+                chat_prompt.push_str("Question: ");
                 chat_prompt.push_str(&req.prompt);
+                chat_prompt.push_str("\n\nAnswer: ");
                 chat_prompt.push_str("<end_of_turn>\n");
 
                 chat_prompt.push_str("<start_of_turn>model\n");
+                
+                // If response_prefix is set, append it to guide small models
+                if let Some(ref prefix) = req.response_prefix {
+                    tracing::info!("[INFERENCE] Appending response_prefix to prompt: {}", prefix);
+                    chat_prompt.push_str(prefix);
+                }
             }
         }
         
         tracing::info!("[CONTEXT] Full prompt length: {} chars, {} history turns", chat_prompt.len(), req.history.len());
         tracing::info!("[CONTEXT] Prompt template: {:?}", self.handle.template);
-        tracing::info!("[CONTEXT] Prompt preview (first 200 chars): {:?}", &chat_prompt.chars().take(200).collect::<String>());
+        tracing::info!("[CONTEXT] is_qwen35: {}", self.handle.model.is_hybrid_attention());
+        
+        // For Qwen 3.5, log the FULL prompt to debug multi-turn issues
+        if self.handle.model.is_hybrid_attention() {
+            tracing::info!("[QWEN35 PROMPT] Full prompt:\n{}", chat_prompt);
+        } else {
+            tracing::info!("[CONTEXT] Prompt preview (first 200 chars): {:?}", &chat_prompt.chars().take(200).collect::<String>());
+        }
 
         let encoding = tokenizer
             .encode(chat_prompt.as_str(), true)
             .map_err(|e| anyhow::anyhow!("Tokenizer error: {e}"))?;
         let prompt_ids = encoding.get_ids();
         
-        // Diagnostic: log first 20 token IDs and their decoded text to file
+        // Diagnostic: log first 20 token IDs
         tracing::info!("[CONTEXT] First 20 prompt token IDs: {:?}", &prompt_ids[..prompt_ids.len().min(20)]);
-        let _ = std::fs::write(
-            "C:\\Users\\User\\.gemini\\antigravity\\scratch\\frust\\src-tauri\\frust_debug.log",
-            format!("PROMPT: {}\n\nTOKENS: {:?}", chat_prompt, prompt_ids)
-        );
 
         // ── Prefill ────────────────────────────────────────────────────────
+        // Fix 18: For hybrid attention models:
+        // - First turn: seqlen_offset = 0, process full prompt
+        // - Multi-turn: seqlen_offset preserved, process incremental prompt
+        //
+        // FULL ATTENTION: KV cache preserved, positions continue from offset
+        // LINEAR ATTENTION: recurrent_state preserved, continues from previous state
+        //
+        // We feed INCREMENTAL tokens (only new user message + assistant prefix).
+        // The KV cache appends new entries, positions continue correctly.
+        // No shape mismatch because we're appending, not replacing.
         let prefix_tensor = Tensor::from_slice(prompt_ids, (1, prompt_ids.len()), device)
             .context("building prompt tensor")?;
+        let tokens_to_process = prompt_ids.len();
+        // Use seqlen_offset for proper RoPE positioning
+        // For first turn: seqlen_offset = 0
+        // For multi-turn: seqlen_offset = total tokens processed so far
+        let offset_for_forward = self.seqlen_offset;
+        
+        // Get model type for conditional logic
+        let is_hybrid = self.handle.model.is_hybrid_attention();
+        let is_multi_turn = req.history.len() > 0;
 
         // Quantized Qwen2 model: forward returns [batch, vocab] for last token
-        tracing::info!("[DIAG] Calling model.forward() for prefill...");
+        tracing::info!("[DIAG] Calling model.forward() for prefill with {} tokens at offset {}...", tokens_to_process, offset_for_forward);
         let prefill_logits = self.handle.model
-            .forward(&prefix_tensor, self.seqlen_offset)
+            .forward(&prefix_tensor, offset_for_forward)
             .map_err(|e| anyhow::anyhow!("Prefill forward error: {e}"))?;
         tracing::info!("[DIAG] Prefill forward returned, logits shape={:?}", prefill_logits.shape());
         
@@ -602,7 +928,13 @@ impl InferenceEngine {
         tracing::info!("[DIAG] Squeezing logits...");
         let prefill_logits = prefill_logits.squeeze(0)?.squeeze(0)?;
         tracing::info!("[DIAG] After squeeze, logits shape={:?}", prefill_logits.shape());
-        self.seqlen_offset += prompt_ids.len();
+        
+        // Update offsets
+        self.seqlen_offset += tokens_to_process;
+        if is_hybrid {
+            self.recurrent_tokens_processed += tokens_to_process;
+            tracing::info!("[QWEN35] recurrent_tokens_processed now: {}", self.recurrent_tokens_processed);
+        }
 
         // ── Diagnostic ────────────────────────────────────────────────────
         {
@@ -622,6 +954,41 @@ impl InferenceEngine {
                 argmax, argmax_text
             );
         }
+
+        // ── EOS Suppression for Qwen 3.5 (ALL generations) ─────────────────────────────
+        // Qwen 3.5 0.8B tends to output EOS immediately on BOTH first turn AND multi-turn.
+        // Fix 10: Apply EOS suppression for ALL Qwen 3.5 generations, not just multi-turn.
+        // The previous fix (gated behind is_multi_turn) caused the first prompt to fail
+        // because the model would output EOS immediately with no suppression active.
+        let prefill_logits = if is_hybrid {
+            tracing::info!("[QWEN35] Suppressing EOS token {} for prefill (is_multi_turn={})", eos_token_id, is_multi_turn);
+            
+            // Convert to f32 for manipulation
+            let mut logits_vec: Vec<f32> = prefill_logits.to_dtype(DType::F32)?.to_vec1()
+                .context("converting logits to vec for EOS suppression")?;
+            
+            // Suppress EOS token by setting its logit to negative infinity
+            if (eos_token_id as usize) < logits_vec.len() {
+                let original_eos_logit = logits_vec[eos_token_id as usize];
+                tracing::info!("[QWEN35] EOS token {} original logit: {}", eos_token_id, original_eos_logit);
+                logits_vec[eos_token_id as usize] = f32::NEG_INFINITY;
+                
+                // Also suppress common stop tokens that might cause early termination
+                // For ChatML format, also suppress <|im_start|> if it exists
+                // Token 151644 is <|im_start|> in Qwen tokenizer
+                let im_start_token = 151644u32;
+                if (im_start_token as usize) < logits_vec.len() {
+                    logits_vec[im_start_token as usize] = f32::NEG_INFINITY;
+                    tracing::info!("[QWEN35] Also suppressing <|im_start|> token {}", im_start_token);
+                }
+            }
+            
+            // Convert back to tensor
+            Tensor::from_slice(&logits_vec, prefill_logits.shape().dims(), device)?
+                .to_dtype(prefill_logits.dtype())?
+        } else {
+            prefill_logits
+        };
 
         let first_token = sample_next_token_with_repetition(&prefill_logits, &sampling, &[])
             .context("sampling first token from prefill")?;
@@ -714,6 +1081,32 @@ impl InferenceEngine {
                     step, argmax, argmax_text
                 );
             }
+            // ── Fix 12: Extended EOS suppression for Qwen 3.5 ──────────────
+            // Qwen 3.5 0.8B has a strong tendency to emit EOS in the first few decode steps
+            // on BOTH first turn AND multi-turn.
+            //
+            // Fix 10 used 10 steps which worked for first turn but not multi-turn.
+            // Fix 12 extends this to 20 steps for multi-turn to give the model more runway.
+            //
+            // The small model needs more tokens to "warm up" and get into a good generation
+            // pattern, especially on multi-turn where it sees more context.
+            let eos_suppression_steps = if is_multi_turn { 20 } else { 10 };
+            let logits = if is_hybrid && step < eos_suppression_steps {
+                let mut logits_vec: Vec<f32> = logits.to_dtype(DType::F32)?.to_vec1()
+                    .context("converting logits for EOS suppression in decode")?;
+                if (eos_token_id as usize) < logits_vec.len() {
+                    logits_vec[eos_token_id as usize] = f32::NEG_INFINITY;
+                }
+                // Also suppress <|im_start|> to prevent the model from starting a new turn
+                let im_start_token = 151644u32;
+                if (im_start_token as usize) < logits_vec.len() {
+                    logits_vec[im_start_token as usize] = f32::NEG_INFINITY;
+                }
+                Tensor::from_slice(&logits_vec, logits.shape().dims(), device)?
+                    .to_dtype(logits.dtype())?
+            } else {
+                logits
+            };
 
             let next_token = sample_next_token_with_repetition(&logits, &sampling, &generated_tokens)
                 .context("sampling next token")?;
@@ -753,13 +1146,28 @@ impl InferenceEngine {
             
             // Get only the new portion (full_text minus what we've already sent)
             // Use saturating bounds check to prevent panic if tokenizer output changes
+            // IMPORTANT: We must slice at a valid UTF-8 character boundary to avoid panic
+            // with multi-byte characters like emojis (e.g., '🌟' is 4 bytes)
             let slice_start = prev_text_len.min(full_text.len());
-            let new_text = full_text[slice_start..].to_string();
+            
+            // Find the nearest valid UTF-8 boundary at or after slice_start
+            // This prevents "byte index X is not a char boundary" panics
+            let safe_slice_start = if slice_start < full_text.len() {
+                // Find the char boundary at or after slice_start
+                full_text.char_indices()
+                    .find(|(idx, _)| *idx >= slice_start)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(full_text.len())
+            } else {
+                slice_start
+            };
+            
+            let new_text = full_text[safe_slice_start..].to_string();
             
             // Diagnostic: show the slice operation
             if step < 10 {
-                tracing::info!("[DIAG] Slice: prev_text_len={}, full_text.len={}, new_text={:?}",
-                    prev_text_len, full_text.len(), new_text);
+                tracing::info!("[DIAG] Slice: prev_text_len={}, safe_slice_start={}, full_text.len={}, new_text={:?}",
+                    prev_text_len, safe_slice_start, full_text.len(), new_text);
             }
             
             prev_text_len = full_text.len();
@@ -795,6 +1203,17 @@ impl InferenceEngine {
             if next_token == eos_token_id || self.handle.stop_token_ids.contains(&next_token) {
                 tracing::debug!("Stop token reached after {tokens_generated} tokens (token_id: {})", next_token);
                 break;
+            }
+            
+            // Check for string-based stop sequences
+            if !req.stop_sequences.is_empty() {
+                let full_text_so_far = tokenizer.decode(&generated_tokens, false).unwrap_or_default();
+                for stop_seq in &req.stop_sequences {
+                    if full_text_so_far.contains(stop_seq) {
+                        tracing::debug!("Stop sequence '{}' reached after {tokens_generated} tokens", stop_seq);
+                        break;
+                    }
+                }
             }
         }
 
@@ -839,6 +1258,8 @@ pub enum DownloadProgress {
     Loading { step: String },
     /// Everything complete.
     Ready,
+    /// Model has been unloaded.
+    Unloaded,
 }
 
 // ─── Streaming file downloader ────────────────────────────────────────────────
@@ -1069,6 +1490,7 @@ pub async fn load_qwen25_model(
     
     let gguf_cache_c = gguf_cache.clone();
     let cb_c = cb.clone();
+    let model_id_c = model_id.to_string();
 
     let handle = tokio::task::spawn_blocking(move || {
         let mut gguf_file = std::fs::File::open(&gguf_cache_c)
@@ -1086,7 +1508,8 @@ pub async fn load_qwen25_model(
         // Detect model type from GGUF metadata and load appropriate model
         // Qwen 3.5 uses "qwen35." prefix, Qwen 3.x uses "qwen3." prefix, Qwen 2.x uses "qwen2." prefix
         // Gemma 3 uses "gemma3." prefix, original Gemma uses "gemma." prefix
-        let is_qwen3 = gguf_content.metadata.keys().any(|k| k.starts_with("qwen3"));
+        let is_qwen35 = gguf_content.metadata.keys().any(|k| k.starts_with("qwen35."));
+        let is_qwen3 = gguf_content.metadata.keys().any(|k| k.starts_with("qwen3.") || k == "qwen3.context_length");
         let is_gemma3 = gguf_content.metadata.keys().any(|k| k.starts_with("gemma3."));
         let is_gemma = gguf_content.metadata.keys().any(|k| k.starts_with("gemma.") || k == "gemma.context_length");
         
@@ -1217,7 +1640,8 @@ pub async fn load_qwen25_model(
                     .map_err(|e| anyhow::anyhow!("Failed to build Gemma 3 quantized model: {e}"))?;
                 (QwenModel::Gemma3(m), None)
             } else if is_gemma {
-                // Original Gemma (1.x, 2.x, FunctionGemma) - Use custom GPU implementation
+                // Original Gemma (1.x, 2.x) - Use custom GPU implementation
+                // NOTE: FunctionGemma is a Gemma 3 variant and is handled by is_gemma3 branch above
                 tracing::info!("Loading Original Gemma model with GPU KV cache");
                 let cache_arc = std::sync::Arc::new(std::sync::Mutex::new(gpu_cache));
                 gguf_file.seek(std::io::SeekFrom::Start(0))?;
@@ -1234,6 +1658,13 @@ pub async fn load_qwen25_model(
                         (QwenModel::Qwen25(m), None)
                     }
                 }
+            } else if is_qwen35 {
+                // Qwen 3.5 - Hybrid architecture with Gated DeltaNet + Full Attention
+                tracing::info!("Detected Qwen 3.5 model from metadata (hybrid attention/SSM architecture)");
+                gguf_file.seek(std::io::SeekFrom::Start(0))?;
+                let m = qwen35_gguf::ModelWeights::from_gguf(gguf_content, &mut gguf_file, &device)
+                    .map_err(|e| anyhow::anyhow!("Failed to build Qwen 3.5 quantized model: {e}"))?;
+                (QwenModel::Qwen35(m), None)
             } else if is_qwen3 {
                 // Qwen3 - GPU cache not yet supported
                 tracing::info!("Detected Qwen 3.x model from metadata (GPU cache not supported for Qwen3)");
@@ -1288,7 +1719,14 @@ pub async fn load_qwen25_model(
         };
         
         #[cfg(not(feature = "wgpu"))]
-        let model = if is_qwen3 {
+        let model = if is_qwen35 {
+            // Qwen 3.5 - Hybrid architecture with Gated DeltaNet + Full Attention
+            tracing::info!("Detected Qwen 3.5 model from metadata (hybrid attention/SSM architecture)");
+            gguf_file.seek(std::io::SeekFrom::Start(0))?;
+            let m = qwen35_gguf::ModelWeights::from_gguf(gguf_content, &mut gguf_file, &device)
+                .map_err(|e| anyhow::anyhow!("Failed to build Qwen 3.5 quantized model: {e}"))?;
+            QwenModel::Qwen35(m)
+        } else if is_qwen3 {
             tracing::info!("Detected Qwen 3.x model from metadata");
             let m = qwen3_gguf::ModelWeights::from_gguf(gguf_content, &mut gguf_file, &device)
                 .map_err(|e| anyhow::anyhow!("Failed to build Qwen3 quantized model: {e}"))?;
@@ -1403,6 +1841,7 @@ pub async fn load_qwen25_model(
             #[cfg(feature = "wgpu")]
             gpu_kv_cache,
             token_vocab: tokens,
+            model_id: model_id_c,
         })
     }).await.context("spawn_blocking failed")??;
 
@@ -1587,4 +2026,4 @@ fn strip_search_context_tags(input: &str) -> String {
     }
     
     result.trim().to_string()
-}
+} 

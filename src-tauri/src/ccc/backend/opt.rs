@@ -21,7 +21,7 @@ pub trait OptimizationPass {
     fn name(&self) -> &str;
     
     /// Run the pass on the IR graph.
-    fn run(&self, graph: &mut IrGraph) -> Result<bool>;
+    fn run(&mut self, graph: &mut IrGraph) -> Result<bool>;
 }
 
 // ─── Dead Code Elimination ──────────────────────────────────────────────────
@@ -99,7 +99,7 @@ impl OptimizationPass for DeadCodeElimination {
         "dead-code-elimination"
     }
     
-    fn run(&self, graph: &mut IrGraph) -> Result<bool> {
+    fn run(&mut self, graph: &mut IrGraph) -> Result<bool> {
         let mut changed = false;
         
         loop {
@@ -203,7 +203,7 @@ impl ConstantPropagation {
     fn get_const(&self, operand: &Operand) -> ConstValue {
         match operand {
             Operand::ConstI(n) => ConstValue::Int(*n),
-            Operand::ConstF(n) => ConstValue::Float(*n),
+            Operand::ConstF(n) => ConstValue::Float(f64::from_bits(*n)),
             Operand::Value(v) => self.constants.get(v).copied().unwrap_or(ConstValue::Unknown),
             _ => ConstValue::Unknown,
         }
@@ -278,7 +278,7 @@ impl OptimizationPass for ConstantPropagation {
                     if let Some(&const_val) = self.constants.get(v) {
                         *operand = match const_val {
                             ConstValue::Int(n) => Operand::ConstI(n),
-                            ConstValue::Float(n) => Operand::ConstF(n),
+                            ConstValue::Float(n) => Operand::ConstF(n.to_bits()),
                             ConstValue::Bool(b) => Operand::ConstI(if b { 1 } else { 0 }),
                             ConstValue::Unknown => continue,
                         };
@@ -463,7 +463,7 @@ impl OptimizationPipeline {
     pub fn run(&mut self, graph: &mut IrGraph) -> Result<bool> {
         let mut changed = false;
         
-        for pass in &self.passes {
+        for pass in &mut self.passes {
             tracing::debug!("[Opt] Running pass: {}", pass.name());
             if pass.run(graph)? {
                 changed = true;
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn test_dce_pass() {
-        let mut graph = IrGraph::new("test");
+        let mut graph = IrGraph::new("test".to_string());
         
         // Create a simple function with dead code
         let func = Function::new("test".to_string(), Type::I32, vec![]);
@@ -597,7 +597,7 @@ mod tests {
         graph.blocks.get_mut(block_idx).instructions.push(dead_idx);
         graph.blocks.get_mut(block_idx).instructions.push(ret_idx);
         
-        let dce = DeadCodeElimination::new();
+        let mut dce = DeadCodeElimination::new();
         let changed = dce.run(&mut graph).unwrap();
         
         assert!(changed);
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn test_constant_propagation() {
-        let mut graph = IrGraph::new("test");
+        let mut graph = IrGraph::new("test".to_string());
         
         let func = Function::new("test".to_string(), Type::I32, vec![]);
         let func_idx = graph.add_function(func);
@@ -634,7 +634,7 @@ mod tests {
     #[test]
     fn test_optimization_pipeline() {
         let mut pipeline = OptimizationPipeline::standard();
-        let mut graph = IrGraph::new("test");
+        let mut graph = IrGraph::new("test".to_string());
         
         let func = Function::new("test".to_string(), Type::I32, vec![]);
         graph.add_function(func);

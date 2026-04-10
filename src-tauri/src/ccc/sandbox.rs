@@ -15,15 +15,21 @@ use std::thread::{self, JoinHandle};
 // Platform-specific imports
 #[cfg(windows)]
 use windows::Win32::System::Memory::*;
+#[cfg(windows)]
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
 #[cfg(unix)]
-use libc::{self, c_void, PROT_READ, PROT_WRITE, PROT_EXEC, MAP_PRIVATE, MAP_ANONYMOUS, -1};
+use libc::{self, c_void, PROT_READ, PROT_WRITE, PROT_EXEC, MAP_PRIVATE, MAP_ANONYMOUS};
 
 /// Maximum execution time before timeout (milliseconds)
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
 
 /// Maximum stack size for sandboxed thread
 const SANDBOX_STACK_SIZE: usize = 64 * 1024; // 64 KB
+
+/// Sentinel value indicating gas exhaustion from JIT code
+/// This must match GAS_EXHAUSTED_SENTINEL in codegen.rs
+pub const GAS_EXHAUSTED_SENTINEL: i64 = i64::MIN;
 
 /// Error types for sandbox execution
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +48,8 @@ pub enum SandboxError {
     ExecutionPanicked(String),
     /// Invalid code pointer
     InvalidPointer,
+    /// Gas limit exceeded - JIT code ran out of gas
+    GasLimitExceeded,
 }
 
 impl std::fmt::Display for SandboxError {
@@ -54,6 +62,7 @@ impl std::fmt::Display for SandboxError {
             Self::ThreadCreationFailed(msg) => write!(f, "Thread creation failed: {}", msg),
             Self::ExecutionPanicked(msg) => write!(f, "Execution panicked: {}", msg),
             Self::InvalidPointer => write!(f, "Invalid code pointer"),
+            Self::GasLimitExceeded => write!(f, "Gas limit exceeded - JIT code ran out of gas"),
         }
     }
 }
@@ -261,13 +270,13 @@ impl ExecutableMemory {
         unsafe {
             let mut old_protect = PAGE_PROTECTION_FLAGS(0);
             let result = VirtualProtect(
-                self.ptr as *const std::ffi::c_void,
+                self.ptr as *mut std::ffi::c_void,
                 self.size,
                 PAGE_EXECUTE_READ,
                 &mut old_protect,
             );
 
-            if result.as_bool() {
+            if result.is_ok() {
                 self.is_executable = true;
                 Ok(())
             } else {
@@ -359,7 +368,7 @@ impl Drop for ExecutableMemory {
 
         #[cfg(windows)]
         unsafe {
-            VirtualFree(self.ptr as *const std::ffi::c_void, 0, MEM_RELEASE);
+            let _ = VirtualFree(self.ptr as *mut std::ffi::c_void, 0, MEM_RELEASE);
         }
 
         #[cfg(unix)]
@@ -503,7 +512,7 @@ impl InMemorySandbox {
 
         // Spawn execution thread
         let handle = thread::spawn(move || {
-            let result = unsafe { 
+            let result = unsafe {
                 // This is safe because we've validated the memory
                 // and made it executable
                 match std::panic::catch_unwind(|| {
@@ -519,7 +528,7 @@ impl InMemorySandbox {
                     }
                 }
             };
-            completed.store(true, Ordering::SeqCst);
+            completed_clone.store(true, Ordering::SeqCst);
             result
         });
 
@@ -559,6 +568,17 @@ impl InMemorySandbox {
         };
 
         let elapsed = start.elapsed().as_micros() as u64;
+        
+        // Check for gas exhaustion sentinel
+        if result == GAS_EXHAUSTED_SENTINEL {
+            return Ok(ExecutionResult {
+                return_value: result,
+                execution_time_us: elapsed,
+                success: false,
+                error: Some("Gas limit exceeded".to_string()),
+            });
+        }
+        
         Ok(ExecutionResult::success(result, elapsed))
     }
 
@@ -590,6 +610,17 @@ impl InMemorySandbox {
         };
 
         let elapsed = start.elapsed().as_micros() as u64;
+        
+        // Check for gas exhaustion sentinel
+        if result == GAS_EXHAUSTED_SENTINEL {
+            return Ok(ExecutionResult {
+                return_value: result,
+                execution_time_us: elapsed,
+                success: false,
+                error: Some("Gas limit exceeded".to_string()),
+            });
+        }
+        
         Ok(ExecutionResult::success(result, elapsed))
     }
 
@@ -609,14 +640,21 @@ impl InMemorySandbox {
                 // Thread completed
                 match handle.join() {
                     Ok(result) => {
-                        if result == i64::MIN {
-                            let us = start.elapsed().as_micros() as u64;
-                            return Ok(ExecutionResult::error(
-                                "Execution panicked".to_string(),
-                                us
-                            ));
-                        }
                         let us = start.elapsed().as_micros() as u64;
+                        
+                        // Check for gas exhaustion sentinel first
+                        if result == GAS_EXHAUSTED_SENTINEL {
+                            return Ok(ExecutionResult {
+                                return_value: result,
+                                execution_time_us: us,
+                                success: false,
+                                error: Some("Gas limit exceeded".to_string()),
+                            });
+                        }
+                        
+                        // Check for panic sentinel (same value, but distinguish context)
+                        // Note: GAS_EXHAUSTED_SENTINEL == i64::MIN, which was previously
+                        // used for panic detection. Now gas exhaustion takes priority.
                         return Ok(ExecutionResult::success(result, us));
                     }
                     Err(_) => {

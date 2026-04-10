@@ -54,6 +54,7 @@ impl ModelFamily for GemmaModelFamily {
                 top_p: 1.0,        // Not used with temp=0
                 top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.2,  // Higher penalty for small model
+                presence_penalty: 0.0,
             }),
             
             // Gemma 3 4B - using unsloth for consistent quality
@@ -72,6 +73,7 @@ impl ModelFamily for GemmaModelFamily {
                 top_p: 1.0,        // Not used with temp=0
                 top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.15,  // Moderate penalty for 4B model
+                presence_penalty: 0.0,
             }),
             
             // Gemma 3 27B - using unsloth for consistent quality
@@ -90,6 +92,7 @@ impl ModelFamily for GemmaModelFamily {
                 top_p: 1.0,        // Not used with temp=0
                 top_k: 0,          // Not used with temp=0
                 repetition_penalty: 1.1,  // Standard penalty for flagship model
+                presence_penalty: 0.0,
             }),
         ]
     }

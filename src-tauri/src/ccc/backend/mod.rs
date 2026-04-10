@@ -71,7 +71,7 @@ impl JitPipeline {
     /// Create a new JIT pipeline with default configuration
     pub fn new() -> Self {
         Self {
-            builder: SsaBuilder::new(),
+            builder: SsaBuilder::new("module".to_string()),
             optimizer: OptimizationPipeline::default(),
             regalloc: LinearScanAllocator::new(),
             codegen: NativeCodeGenerator::new(),
@@ -79,35 +79,36 @@ impl JitPipeline {
     }
 
     /// Compile AST to native machine code
-    pub fn compile(&mut self, ast: &[AstNode]) -> Result<JitCode, String> {
+    pub fn compile(&mut self, ast: &AstNode) -> Result<JitCode, String> {
         // Step 1: Lower AST to SSA IR
-        let graph = self.builder.build_from_ast(ast)?;
+        let mut graph = self.builder.build(ast)
+            .map_err(|e| format!("Build error: {}", e))?
+            .clone(); // Clone to get mutable ownership
 
         // Step 2: Run optimization passes
-        let optimized_graph = self.optimizer.run(&graph)?;
+        self.optimizer.run(&mut graph)
+            .map_err(|e| format!("Optimization error: {}", e))?;
 
         // Step 3: Allocate registers
-        let allocation = self.regalloc.allocate(&optimized_graph)?;
+        let allocation = self.regalloc.allocate(&graph)?;
 
         // Step 4: Generate native code
-        let jit_code = self.codegen.generate(&optimized_graph, allocation)?;
+        let jit_code = self.codegen.generate(&graph, allocation)?;
 
         Ok(jit_code)
     }
 
     /// Compile a simple function that returns a constant
     pub fn compile_constant(&mut self, value: i64) -> Result<JitCode, String> {
+        use builder::{CType, BinOp};
+        
         // Create a simple AST: int main() { return value; }
-        let ast = vec![
-            AstNode::Decl(AstDecl::Function {
-                name: "main".to_string(),
-                params: vec![],
-                return_type: "int".to_string(),
-                body: vec![
-                    AstStmt::Return(Some(AstExpr::Literal(value)))
-                ],
-            }),
-        ];
+        let ast = AstNode::FunctionDef {
+            name: "main".to_string(),
+            return_type: CType::Int,
+            params: vec![],
+            body: Box::new(AstStmt::Return(Some(AstExpr::Int(value)))),
+        };
         self.compile(&ast)
     }
 
@@ -118,36 +119,28 @@ impl JitPipeline {
         a: i64,
         b: i64,
     ) -> Result<JitCode, String> {
-        let op_expr = match op {
-            "+" => AstExpr::Add(
-                Box::new(AstExpr::Literal(a)),
-                Box::new(AstExpr::Literal(b)),
-            ),
-            "-" => AstExpr::Sub(
-                Box::new(AstExpr::Literal(a)),
-                Box::new(AstExpr::Literal(b)),
-            ),
-            "*" => AstExpr::Mul(
-                Box::new(AstExpr::Literal(a)),
-                Box::new(AstExpr::Literal(b)),
-            ),
-            "/" => AstExpr::Div(
-                Box::new(AstExpr::Literal(a)),
-                Box::new(AstExpr::Literal(b)),
-            ),
+        use builder::{CType, BinOp};
+        
+        let binop = match op {
+            "+" => BinOp::Add,
+            "-" => BinOp::Sub,
+            "*" => BinOp::Mul,
+            "/" => BinOp::Div,
             _ => return Err(format!("Unknown operator: {}", op)),
         };
 
-        let ast = vec![
-            AstNode::Decl(AstDecl::Function {
-                name: "main".to_string(),
-                params: vec![],
-                return_type: "int".to_string(),
-                body: vec![
-                    AstStmt::Return(Some(op_expr))
-                ],
-            }),
-        ];
+        let op_expr = AstExpr::BinaryOp {
+            op: binop,
+            left: Box::new(AstExpr::Int(a)),
+            right: Box::new(AstExpr::Int(b)),
+        };
+
+        let ast = AstNode::FunctionDef {
+            name: "main".to_string(),
+            return_type: CType::Int,
+            params: vec![],
+            body: Box::new(AstStmt::Return(Some(op_expr))),
+        };
         self.compile(&ast)
     }
 }

@@ -1,7 +1,12 @@
 //! Function Calling Gemma Model Family Configuration
 //!
-//! Function Calling Gemma is a specialized variant of Gemma fine-tuned
+//! Function Calling Gemma is a specialized variant of **Gemma 3** fine-tuned
 //! for tool/function calling use cases, ideal for building AI agents.
+//!
+//! ## Architecture
+//! - Based on Gemma 3 architecture (uses `quantized_gemma3` from candle-transformers)
+//! - Same tokenizer as Gemma 3 (262,144 token vocabulary, Unigram with Metaspace)
+//! - Detected via `gemma3.` prefix in GGUF metadata
 //!
 //! ## Model Variants
 //! - **270M Q4_0**: Ultra-lightweight 4-bit quantization
@@ -32,6 +37,7 @@ impl ModelFamily for FunctionGemmaModelFamily {
             top_p: 0.9,
             top_k: 40,
             repetition_penalty: 1.2, // Higher penalty for small model to prevent loops
+            presence_penalty: 0.0,
         };
         
         vec![

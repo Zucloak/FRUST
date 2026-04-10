@@ -139,6 +139,19 @@ const MODELS: &[ModelInfo] = &[
     },
     // Qwen 2.5 Coder Series - Code-optimized models
     ModelInfo {
+        id: "qwen2.5-coder-0.5b",
+        label: "Qwen 2.5 Coder 0.5B  ·  ~400 MB",
+        params_b: 0.5,
+        capabilities: ModelCapabilities {
+            thinking: false,  // Too small for reliable thinking
+            vision: false,
+            video: false,
+            file_upload: false,
+            tool_calling: true,  // Coder models excel at structured output
+            min_thinking_params: 3.0,
+        },
+    },
+    ModelInfo {
         id: "qwen2.5-coder-1.5b",
         label: "Qwen 2.5 Coder 1.5B  ·  ~1 GB",
         params_b: 1.5,
@@ -188,19 +201,6 @@ const MODELS: &[ModelInfo] = &[
             video: false,
             file_upload: false,
             tool_calling: true,  // Qwen 3.5 has improved tool calling
-            min_thinking_params: 3.0,
-        },
-    },
-    ModelInfo {
-        id: "qwen3.5-4b",
-        label: "⚡ Qwen 3.5 — 4B    ·  ~2.8 GB",
-        params_b: 4.0,
-        capabilities: ModelCapabilities {
-            thinking: true,   // 4B supports enhanced thinking
-            vision: false,
-            video: false,
-            file_upload: false,
-            tool_calling: true,  // Excellent function calling
             min_thinking_params: 3.0,
         },
     },
@@ -399,6 +399,7 @@ pub enum DownloadProgress {
     },
     Loading { step: String },
     Ready,
+    Unloaded,
 }
 #[wasm_bindgen]
 extern "C" {
@@ -583,6 +584,11 @@ pub fn SettingsPanel(
                     stat_sig.set("Resolving...".into());
                     prog_sig.set(Some(prog));
                 }
+                DownloadProgress::Unloaded => {
+                    loaded_sig.set(false);
+                    stat_sig.set("Unloaded".into());
+                    prog_sig.set(None);
+                }
             }
         });
     });
@@ -766,7 +772,7 @@ pub fn SettingsPanel(
                     </button>
                 </div>
                 
-                // Custom Scrollable Dropdown
+                // Custom Scrollable Dropdown with Animated Arrow
                 <div style="position:relative;">
                     <button
                         class="btn btn-ghost"
@@ -787,7 +793,21 @@ pub fn SettingsPanel(
                                 "Select a model...".to_string()
                             }
                         }}
-                        <span style="font-size:10px;opacity:0.6;margin-left:8px;">"▼"</span>
+                        // Animated dropdown arrow (rotates when open)
+                        <svg
+                            class="accordion-arrow"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="var(--text-4)"
+                            stroke-width="2.5"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            style=move || format!("transition: transform 0.2s ease; transform: rotate({}deg);", if show_dropdown.get() { 180 } else { 0 })
+                        >
+                            <polyline points="6 9 12 15 18 9"></polyline>
+                        </svg>
                     </button>
                     
                     <Show when=move || show_dropdown.get()>
@@ -1523,6 +1543,11 @@ pub fn SettingsPanel(
                                                         move |_| {
                                                             if cog_id == "builtin-web-search" {
                                                                 show_ws_settings.update(|v| *v = !*v);
+                                                            }
+                                                            // Med-Triage opens the panel directly when clicking settings
+                                                            if cog_id == "builtin-med-triage" {
+                                                                // Signal to open med-triage panel - handled via context
+                                                                web_sys::console::log_1(&"Med-Triage settings clicked".into());
                                                             }
                                                         }
                                                     }

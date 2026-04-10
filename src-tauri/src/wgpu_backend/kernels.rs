@@ -33,6 +33,11 @@ pub struct KernelManager {
     // Reduction
     pub sum_kernel: ComputePipeline,
     pub max_kernel: ComputePipeline,
+    
+    // Gated DeltaNet - Parallel Scan (uses separate bind group layout)
+    pub parallel_scan_kernel: ComputePipeline,
+    /// Bind group layout for parallel scan kernel (5 bindings)
+    pub parallel_scan_bind_layout: BindGroupLayout,
 }
 
 impl KernelManager {
@@ -94,6 +99,74 @@ impl KernelManager {
             push_constant_ranges: &[],
         });
 
+        // Create parallel scan bind group layout (5 bindings for Gated DeltaNet)
+        let parallel_scan_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("parallel_scan_bind_layout"),
+            entries: &[
+                // Binding 0: Input values (read-only)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // Binding 1: Gates (read-only)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // Binding 2: Output values (read-write)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // Binding 3: Output gates (read-write)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // Binding 4: Parameters (uniform)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let parallel_scan_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("parallel_scan_pipeline_layout"),
+            bind_group_layouts: &[&parallel_scan_bind_layout],
+            push_constant_ranges: &[],
+        });
+
         Self {
             add_kernel: create_add_kernel(device, &pipeline_layout),
             mul_kernel: create_mul_kernel(device, &pipeline_layout),
@@ -111,6 +184,8 @@ impl KernelManager {
             rope_kernel: create_rope_kernel(device, &pipeline_layout),
             sum_kernel: create_sum_kernel(device, &pipeline_layout),
             max_kernel: create_max_kernel(device, &pipeline_layout),
+            parallel_scan_kernel: create_parallel_scan_kernel(device, &parallel_scan_pipeline_layout),
+            parallel_scan_bind_layout,
         }
     }
 }
@@ -334,6 +409,31 @@ fn create_max_kernel(device: &Device, layout: &PipelineLayout) -> ComputePipelin
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("max_pipeline"),
+        layout: Some(layout),
+        module: &shader,
+        entry_point: "main",
+        compilation_options: Default::default(),
+    })
+}
+
+// ─── Gated DeltaNet Kernels ─────────────────────────────────────────────────────
+
+/// Create parallel scan kernel for Gated DeltaNet recurrent state updates.
+///
+/// This kernel implements the Blelloch work-efficient parallel prefix scan
+/// algorithm for computing recurrent state updates in O(log N) parallel time:
+///
+/// S_t = S_{t-1} × g_t + input_t
+///
+/// The gated delta monoid operation is:
+/// (s1, g1) ⊗ (s2, g2) = (s2 + g2 × s1, g1 × g2)
+fn create_parallel_scan_kernel(device: &Device, layout: &PipelineLayout) -> ComputePipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("parallel_scan_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/parallel_scan.wgsl").into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("parallel_scan_pipeline"),
         layout: Some(layout),
         module: &shader,
         entry_point: "main",
