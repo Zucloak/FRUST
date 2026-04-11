@@ -182,7 +182,7 @@ FRUST follows a three-tier architecture:
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                     Leptos Frontend (WASM)                   │
+│                     Leptos Frontend (WASM)                  │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
 │  │   Chat.rs   │  │ Settings.rs │  │    Tauri Bridge     │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────┘  │
@@ -191,7 +191,7 @@ FRUST follows a three-tier architecture:
                               │ Tauri IPC
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                    Rust Backend (Tauri)                      │
+│                    Rust Backend (Tauri)                     │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
 │  │   State.rs  │  │ Inference.rs│  │    Model Loaders    │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────┘  │
@@ -199,7 +199,7 @@ FRUST follows a three-tier architecture:
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                    WebGPU Compute Engine                     │
+│                    WebGPU Compute Engine                    │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
 │  │  Device.rs  │  │  Tensor.rs  │  │   GPU KV Cache      │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────┘  │
